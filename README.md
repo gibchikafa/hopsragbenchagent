@@ -14,7 +14,7 @@ no data at all.
 | [`financial_advisor/`](financial_advisor/) | Google's [ADK financial-advisor recipe](https://github.com/google/adk-recipes/tree/main/python/agents/financial-advisor) on LangGraph, with OpenAI Agents SDK and Claude Agent SDK flavours: a coordinator calling four analysts in turn, with reports passed through the SDK's working memory. No feature pipeline; the data analyst searches the web. |
 | [`data_analyst/`](data_analyst/) | Multimodal in and out, no model: attach a CSV, ask "total revenue by region", get a summary, a PNG chart and a CSV of the numbers back. Shows how the chat panel delivers attachments and how binary parts travel in a streamed reply. One file. |
 | [`agent_memory/`](agent_memory/) | The memory service on its own: a small assistant that stores what you tell it, recalls it in your next conversation, searches what you said before, and prints what is in each tier when you ask. No feature pipeline, one file. |
-| [`composed/`](composed/) | Two agents, one calling the other over A2A with `remote_agent`: a concierge that takes an order and a pricing agent that quotes it, and asks before a discount. No model. |
+| [`composed/`](composed/) | Two Claude Agent SDK agents, one calling the other over A2A with `remote_agent`: a concierge whose tool is a pricing agent, which quotes an order and asks a person before a discount. |
 
 Each folder has its own README with deployment steps.
 
