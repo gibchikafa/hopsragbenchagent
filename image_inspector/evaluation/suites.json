@@ -1,0 +1,20 @@
+[
+  {
+    "name": "Describes the picture and returns it in gray",
+    "description": "A picture attached to each task, sent as an image part: the reply describes it exactly and carries a gray copy back. Image in, image out.",
+    "tags": [
+      "image-inspector",
+      "multimodal"
+    ],
+    "executionMode": "read_only",
+    "passPolicy": "all",
+    "passThreshold": 1.0,
+    "evaluators": [
+      "Describes the picture",
+      "Returns it in gray"
+    ],
+    "tasksFile": "tasks/describes_the_picture.jsonl",
+    "gateMetric": "pass_rate",
+    "gateThreshold": 1.0
+  }
+]

@@ -1,0 +1,24 @@
+[
+  {
+    "name": "Describes the recording",
+    "description": "The reply states the recording's length, rate, channels, peak loudness and main tone, as the samples give them. Every figure is computed, so the expected sentence is exact.",
+    "checks": [
+      {
+        "type": "contains",
+        "name": "describes_the_recording"
+      }
+    ]
+  },
+  {
+    "name": "Answers in text only",
+    "description": "A recording in is answered in words: the reply carries no picture, recording or file.",
+    "checks": [
+      {
+        "type": "response_part",
+        "name": "answers_in_text_only",
+        "min_count": 0,
+        "max_count": 0
+      }
+    ]
+  }
+]

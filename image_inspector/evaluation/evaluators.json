@@ -1,0 +1,26 @@
+[
+  {
+    "name": "Describes the picture",
+    "description": "The reply states the picture's size, format, average colour and the colour most of it is, as the pixels give them. Every figure is computed, so the expected sentence is exact.",
+    "checks": [
+      {
+        "type": "contains",
+        "name": "describes_the_picture"
+      }
+    ]
+  },
+  {
+    "name": "Returns it in gray",
+    "description": "The reply carries exactly one PNG -- the gray copy -- as an image part. Graded on the reply's parts, not on its text saying so.",
+    "checks": [
+      {
+        "type": "response_part",
+        "name": "returns_the_gray_copy",
+        "part_type": "image",
+        "media_type": "image/png",
+        "min_count": 1,
+        "max_count": 1
+      }
+    ]
+  }
+]

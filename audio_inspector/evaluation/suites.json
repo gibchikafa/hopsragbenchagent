@@ -1,0 +1,20 @@
+[
+  {
+    "name": "Describes the recording",
+    "description": "A WAV recording attached to each task, sent as an audio part: the reply describes it exactly, in text. Audio in, text out.",
+    "tags": [
+      "audio-inspector",
+      "multimodal"
+    ],
+    "executionMode": "read_only",
+    "passPolicy": "all",
+    "passThreshold": 1.0,
+    "evaluators": [
+      "Describes the recording",
+      "Answers in text only"
+    ],
+    "tasksFile": "tasks/describes_the_recording.jsonl",
+    "gateMetric": "pass_rate",
+    "gateThreshold": 1.0
+  }
+]

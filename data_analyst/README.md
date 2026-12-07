@@ -178,9 +178,9 @@ requests.post(f"{agent.url}/v1/chat", headers=auth, json={
 
 ## Evaluate it
 
-The suites are in [`evaluation/`](evaluation/): four of them plus an evaluator for
-live traffic, all `contains` and `regex`, since the agent is deterministic and
-calls no model. Create and freeze them, then run one against the deployment:
+The suites are in [`evaluation/`](evaluation/): six of them plus an evaluator for
+live traffic, all `contains`, `regex` and the part checks, since the agent is
+deterministic and calls no model. Create and freeze them, then run one against the deployment:
 
 ```bash
 export HOPSWORKS_HOST=https://...  HOPSWORKS_PROJECT=...  HOPSWORKS_API_KEY=...
@@ -194,10 +194,30 @@ agent = agents.get_agent("dataanalyst")
 run = agent.run(agents.suites.find("Answers the numbers")).wait()
 ```
 
-A task's question is text, so a case carries the table inlined the way the chat
-panel attaches it, and names its person in the question (`case-01@eval.example --
-total revenue by region`) so the identity gate is passed inside the trial. Every
-case also runs in-process in `test_evaluation_cases.py`.
+Most cases carry the table inlined in the question, the way the chat panel attaches
+a text file. **Returns the chart and the numbers** attaches `sample_sales.csv` to the
+task instead (an `attachments` column in the tasks file), and grades what the reply
+carried back beyond text:
+
+```python
+from hopsworks_agents.eval.sdk import check
+
+suite = agents.suites.create("Chart and numbers", checks=[
+    check("response_part", "returns_the_chart", part_type="image", media_type="image/png"),
+    check("file_part_contains", "returns_the_numbers", media_type="text/csv"),
+])
+task = agents.tasks.create("case-60@eval.example -- total revenue by region")
+task.attach("sample_sales.csv")                    # typed text/csv from its name
+agents.tasks.add_to_suite(task, suite, expectations={"returns_the_numbers": "East,2775"})
+run = agent.run(agents.suites.publish(suite)).wait()
+trial = run.trials()[0]
+trial.output_parts                                 # [{"type": "image", ...}, {"type": "file", ...}]
+agents.runs.output_part(trial, 0)                  # the PNG the agent returned
+```
+
+Every case names its person in the question (`case-01@eval.example -- total revenue by
+region`) so the identity gate is passed inside the trial, and every case also runs
+in-process in `test_evaluation_cases.py`.
 
 ## Run the tests
 

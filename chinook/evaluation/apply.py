@@ -183,8 +183,13 @@ def import_tasks(suite, checks: list[dict], path: Path) -> int:
         # Who the task is asked as, when the row says: an agent that identifies people before
         # it does anything else answers an anonymous task with the question and nothing more.
         identity = {key: row[key] for key in ("subject", "context") if row.get(key)}
-        suite.add_task(turns if len(turns) > 1 else turns[0],
-                       expectations=expectations_of(row, checks), **identity)
+        task = suite.add_task(turns if len(turns) > 1 else turns[0],
+                              expectations=expectations_of(row, checks), **identity)
+        # Files the first turn carries -- a table, a picture, a recording -- named
+        # relative to the tasks file. The runner sends each the way the chat panel
+        # does, so the agent meets the same message a person would send it.
+        for attachment in row.get("attachments") or []:
+            task.attach(str(path.parent / attachment))
         held.add(tuple(turns))
         added += 1
     return added

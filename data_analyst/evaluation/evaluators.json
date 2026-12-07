@@ -83,5 +83,30 @@
         "pattern": "(Sum|Average|Median|Count|Maximum|Minimum) of |: \\d+ rows, \\d+ columns|what is your email address|Attach a CSV and ask me|What would you like to know about|Welcome back, |Remembered |Forgot |Nothing stored under|Your last table|Your notes|I have nothing stored for you yet|From earlier conversations|Nothing in our earlier conversations"
       }
     ]
+  },
+  {
+    "name": "Returns the chart",
+    "description": "An aggregate answer comes with the chart drawn from it, as a PNG part of the reply. Checks read the reply's parts, not its text, so a reply that only says it drew one does not pass.",
+    "checks": [
+      {
+        "type": "response_part",
+        "name": "returns_the_chart",
+        "part_type": "image",
+        "media_type": "image/png",
+        "min_count": 1,
+        "max_count": 1
+      }
+    ]
+  },
+  {
+    "name": "Returns the numbers",
+    "description": "The CSV the reply carries holds the figure the table gives for the question. The chart is drawn from that file, so it is the numbers under the picture that are graded.",
+    "checks": [
+      {
+        "type": "file_part_contains",
+        "name": "returns_the_numbers",
+        "media_type": "text/csv"
+      }
+    ]
   }
 ]

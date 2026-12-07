@@ -1,0 +1,4 @@
+{"input": "case-60@eval.example -- total revenue by region", "attachments": ["../../sample_sales.csv"], "returns_the_numbers": "East,2775"}
+{"input": "case-61@eval.example -- average unit_price per category", "attachments": ["../../sample_sales.csv"], "returns_the_numbers": "electronics,260.0"}
+{"input": "case-62@eval.example -- total units by product", "attachments": ["../../sample_sales.csv"], "returns_the_numbers": "widget,27"}
+{"input": "case-63@eval.example -- maximum revenue by month", "attachments": ["../../sample_sales.csv"], "returns_the_numbers": "2026-03,1350"}

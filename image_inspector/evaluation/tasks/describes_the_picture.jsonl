@@ -1,0 +1,2 @@
+{"input": "What is this picture?", "attachments": ["blue_and_red.png"], "describes_the_picture": "A 60x40 PNG picture. Average colour #5d329d; mostly blue (67% of pixels)."}
+{"input": "Describe it, please.", "attachments": ["yellow_square.gif"], "describes_the_picture": "A 32x32 GIF picture. Average colour #f0dc28; mostly yellow (100% of pixels)."}

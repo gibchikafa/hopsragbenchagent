@@ -1,0 +1,2 @@
+{"input": "What did I record?", "attachments": ["tone_440.wav"], "describes_the_recording": "The recording: 1.00 s at 16000 Hz, mono, peak -6.0 dBFS, main tone about 440 Hz."}
+{"input": "Is there anything on this one?", "attachments": ["silence_stereo.wav"], "describes_the_recording": "The recording: 0.50 s at 8000 Hz, 2 channels, silent."}

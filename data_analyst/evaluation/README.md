@@ -8,7 +8,7 @@ loader; what differs is that nothing here needs a judge.
 |---|---|---|
 | Asks | Does it give the figures the table gives, keep the table across turns, ask who it is talking to, and recall what it was told? | Did every reply in production come out as one of the agent's own sentences? |
 | Input | `suites.json` + `tasks/*.jsonl` | Traces the deployment already served |
-| Graded by | `contains` and `regex` -- the agent is deterministic, so every expected string is one it produces | one reference-free `regex`, so it grades every conversation at no cost |
+| Graded by | `contains`, `regex` and the part checks -- the agent is deterministic, so every expected string is one it produces | one reference-free `regex`, so it grades every conversation at no cost |
 | Run it | `apply.py --publish`, then `agent.run(suite)` or the deployment's Evals tab | `sample.py`, or `agent.sample(evaluator=...)` |
 
 ```bash
@@ -17,7 +17,7 @@ python -m data_analyst.evaluation.apply --publish        # offline: library, sui
 python -m data_analyst.evaluation.sample --agent dataanalyst   # online: real traffic
 ```
 
-Run from the repository root. The five suites, from what this agent can get wrong:
+Run from the repository root. The six suites, from what this agent can get wrong:
 
 - **Answers the numbers** -- sum, average, median, count, max, min, by a column and by a
   period of the date column, and describe, on `sample_sales.csv`. Every case is its own
@@ -32,12 +32,18 @@ Run from the repository root. The five suites, from what this agent can get wron
 - **Knows who it is talking to without being told** -- an introduction becomes the
   subject; a name, an employer, a place or "my fiscal year is April" is kept as a fact
   and answered from on a later turn, with no `remember` or `recall` said.
+- **Returns the chart and the numbers** -- `sample_sales.csv` attached to the task rather
+  than pasted into the question (the `attachments` column, paths relative to the tasks
+  file). The runner sends it as the chat panel would, and the reply is graded on what it
+  carried back: one PNG (`response_part`) and a CSV holding the figure
+  (`file_part_contains`).
 
 Two things cannot be graded this way. A refusal (`total revenue by planet`) is an error
 envelope, which the runner records as an agent error rather than an answer, so the
-refusal cases live in `test_data_analyst_agent.py` instead. And the chart itself: checks
-read the reply's text, so the suites grade the numbers the chart is drawn from, and the
-in-process tests check that a PNG came back.
+refusal cases live in `test_data_analyst_agent.py` instead. And whether the chart is a
+good picture: `response_part` checks a PNG came back, and the numbers it is drawn from are
+graded in the CSV beside it, but nothing here looks at the image itself; a judge given
+`images` would.
 
 `test_evaluation_cases.py` beside the agent runs every case here through the agent
 in-process and applies the same checks, so a change to the agent that would fail a suite

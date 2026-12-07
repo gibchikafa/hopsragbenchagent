@@ -87,5 +87,24 @@
     "tasksFile": "tasks/knows_who_it_is_talking_to.jsonl",
     "gateMetric": "pass_rate",
     "gateThreshold": 1.0
+  },
+  {
+    "name": "Returns the chart and the numbers",
+    "description": "sample_sales.csv attached to the task, as a person attaches it in the chat panel, rather than pasted into the question: the runner sends it the same way, and the reply is graded on what it carried back -- one PNG chart, and a CSV holding the figure.",
+    "tags": [
+      "data-analyst",
+      "multimodal"
+    ],
+    "executionMode": "read_only",
+    "passPolicy": "all",
+    "passThreshold": 1.0,
+    "evaluators": [
+      "Returns the chart",
+      "Returns the numbers",
+      "Replies in its own form"
+    ],
+    "tasksFile": "tasks/returns_the_chart_and_the_numbers.jsonl",
+    "gateMetric": "pass_rate",
+    "gateThreshold": 1.0
   }
 ]
