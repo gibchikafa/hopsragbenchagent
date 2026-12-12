@@ -18,6 +18,7 @@ no data at all.
 | [`agent_memory/`](agent_memory/) | The memory service on its own: a small assistant that stores what you tell it, recalls it in your next conversation, searches what you said before, and prints what is in each tier when you ask. No feature pipeline, one file. |
 | [`composed/`](composed/) | Two Claude Agent SDK agents, one calling the other over A2A with `remote_agent`: a concierge whose tool is a pricing agent, which quotes an order and asks a person before a discount. |
 | [`airbnb_planner/`](airbnb_planner/) | The A2A project's [Airbnb planner multi-agent sample](https://github.com/a2aproject/a2a-samples/tree/main/samples/python/agents/airbnb_planner_multiagent): a planner handing requests over A2A to an Airbnb agent and a weather agent, each working through an MCP server over stdio. |
+| [`maneb/`](maneb/) | A tutor for Malawi National Examinations Board past papers, from scanned PDFs: an OCR pipeline, a feature pipeline that embeds each page, a Claude Agent SDK agent that searches the pages and reads the scan itself for figures and tables, a chat app that opens the cited page, and evaluation suites. |
 
 Each folder has its own README with deployment steps.
 

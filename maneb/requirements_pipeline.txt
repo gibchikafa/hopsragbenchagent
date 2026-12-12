@@ -1,0 +1,7 @@
+hopsworks
+pandas
+pypdfium2
+rapidocr
+onnxruntime
+opencv-python-headless
+sentence-transformers==6.3.0
