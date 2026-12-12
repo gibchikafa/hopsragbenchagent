@@ -17,6 +17,7 @@ no data at all.
 | [`audio_inspector/`](audio_inspector/) | Audio in, text out, no model: attach a WAV recording, get its length, rate, loudness and pitch. With an evaluation suite whose tasks attach recordings. One file, standard library only. |
 | [`agent_memory/`](agent_memory/) | The memory service on its own: a small assistant that stores what you tell it, recalls it in your next conversation, searches what you said before, and prints what is in each tier when you ask. No feature pipeline, one file. |
 | [`composed/`](composed/) | Two Claude Agent SDK agents, one calling the other over A2A with `remote_agent`: a concierge whose tool is a pricing agent, which quotes an order and asks a person before a discount. |
+| [`airbnb_planner/`](airbnb_planner/) | The A2A project's [Airbnb planner multi-agent sample](https://github.com/a2aproject/a2a-samples/tree/main/samples/python/agents/airbnb_planner_multiagent): a planner handing requests over A2A to an Airbnb agent and a weather agent, each working through an MCP server over stdio. |
 
 Each folder has its own README with deployment steps.
 
