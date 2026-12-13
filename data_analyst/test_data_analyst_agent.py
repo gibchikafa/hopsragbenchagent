@@ -804,35 +804,55 @@ def test_dimensions_that_cannot_be_read_are_said_not_taken_for_a_total(
     assert semantic_layer.called("query_metrics") == []
 
 
-def test_a_metric_query_asks_for_more_rows_than_the_tools_default(
+def test_a_metric_query_asks_for_one_row_more_than_it_shows(
     client, semantic_layer, example
 ):
     ask(client, "revenue by country")
 
-    assert semantic_layer.limits == [example.METRIC_ROW_LIMIT]
+    assert semantic_layer.limits == [example.METRIC_ROW_LIMIT + 1]
     assert example.METRIC_ROW_LIMIT > 100
 
 
-def test_a_result_at_the_row_limit_does_not_claim_a_count_or_a_lowest(
+def test_a_row_past_the_limit_proves_there_are_more_groups(
+    client, semantic_layer, example, monkeypatch
+):
+    monkeypatch.setattr(example, "METRIC_ROW_LIMIT", 2)
+
+    parts = parts_by_type(ask(client, "revenue by country"))
+
+    text = parts["text"][0]["text"]
+    assert "the first 2 groups, highest by revenue; there are more" in text
+    assert "Highest: SE (190.75)" in text
+    assert "Lowest" not in text.split("\n")[0]
+    assert len(decoded_csv(parts["file"][0])) == 3
+
+
+def test_exactly_as_many_groups_as_the_limit_is_every_group(
     client, semantic_layer, example, monkeypatch
 ):
     monkeypatch.setattr(example, "METRIC_ROW_LIMIT", 3)
 
     text = parts_by_type(ask(client, "revenue by country"))["text"][0]["text"]
 
-    assert "the first 3 groups, highest by revenue; there are more" in text
-    assert "Highest: SE (190.75)" in text
-    assert "Lowest" not in text.split("\n")[0]
-    assert "3 groups." not in text
+    assert "3 groups." in text
+    assert "Lowest: DE (75.5)" in text
+    assert "more" not in text.split("\n")[0]
+
+
+STALE = (
+    "Note: the newest definitions of this semantic project have not compiled, "
+    "so an older build answered."
+)
+AT_LIMIT = (
+    "Note: the result reached the semantic layer's row limit, so there may be more "
+    "rows than these. Narrow the query with filters, fewer group-bys or a limit "
+    "before drawing a conclusion from it."
+)
 
 
 def test_a_note_after_the_rows_is_a_caveat_not_a_row(client, semantic_layer):
-    note = (
-        "Note: the newest definitions of this semantic project have not compiled, "
-        "so an older build answered."
-    )
     semantic_layer.query_answer = (
-        "customer__country,revenue\nSE,190.75\nDE,75.5\n" + note + "\n"
+        "customer__country,revenue\nSE,190.75\nDE,75.5\n\n" + STALE + "\n"
     )
 
     parts = parts_by_type(ask(client, "revenue by country"))
@@ -840,7 +860,7 @@ def test_a_note_after_the_rows_is_a_caveat_not_a_row(client, semantic_layer):
     text = parts["text"][0]["text"]
     assert "2 groups." in text
     assert "Lowest: DE (75.5)" in text
-    assert text.endswith(note)
+    assert text.endswith(STALE)
     assert decoded_csv(parts["file"][0]) == [
         ["customer__country", "revenue"],
         ["SE", "190.75"],
@@ -848,15 +868,94 @@ def test_a_note_after_the_rows_is_a_caveat_not_a_row(client, semantic_layer):
     ]
 
 
-def test_a_result_the_tool_says_was_cut_is_summarised_as_partial(
-    client, semantic_layer
-):
+def test_a_group_whose_name_starts_like_a_note_is_a_group(client, semantic_layer):
     semantic_layer.query_answer = (
-        "customer__country,revenue\nSE,190.75\nDE,75.5\n"
-        "Note: the result was cut at the semantic layer's row limit, so rows are missing.\n"
+        "customer__country,revenue\nSE,190.75\nNote: unknown,75.5\n"
     )
 
     text = parts_by_type(ask(client, "revenue by country"))["text"][0]["text"]
 
-    assert "the first 2 groups" in text
-    assert "rows are missing" in text
+    assert "2 groups." in text
+    assert "Lowest: Note: unknown (75.5)" in text
+
+
+def test_the_semantic_layers_own_limit_says_there_may_be_more(client, semantic_layer):
+    semantic_layer.query_answer = (
+        "customer__country,revenue\nSE,190.75\nDE,75.5\n\n" + AT_LIMIT + "\n"
+    )
+
+    text = parts_by_type(ask(client, "revenue by country"))["text"][0]["text"]
+
+    head = text.split("\n")[0]
+    assert "2 groups." in head and "Lowest: DE (75.5)" in head
+    assert "There may be more groups than these" in head
+    assert "there are more" not in head
+
+
+def test_a_group_with_no_value_is_not_ranked_and_numbers_rank_as_numbers(
+    client, semantic_layer
+):
+    semantic_layer.query_answer = "customer__country,revenue\nSE,100\nDE,9\nUS,\n"
+
+    parts = parts_by_type(ask(client, "revenue by country"))
+
+    head = parts["text"][0]["text"].split("\n")[0]
+    assert "3 groups." in head
+    assert "Highest: SE (100)" in head
+    assert "Lowest: DE (9)" in head
+    assert "1 group has no value." in head
+    assert ["US", ""] in decoded_csv(parts["file"][0])
+
+
+def test_no_group_with_a_value_is_said(client, semantic_layer):
+    semantic_layer.query_answer = "customer__country,revenue\nSE,\nDE,\n"
+
+    parts = parts_by_type(ask(client, "revenue by country"))
+
+    assert "none of the 2 groups has a value" in parts["text"][0]["text"]
+    assert "image" not in parts
+
+
+def test_an_answer_cut_before_its_first_row_is_not_an_empty_result(
+    client, semantic_layer
+):
+    semantic_layer.query_answer = (
+        "customer__country,revenue\n\n"
+        "Note: the answer was cut at 50000 characters, so rows are missing. "
+        "Ask for fewer rows with a limit, filters or fewer group-bys.\n"
+    )
+
+    text = parts_by_type(ask(client, "revenue by country"))["text"][0]["text"]
+
+    assert text.startswith("The answer for revenue was too large to read.")
+    assert "no rows" not in text
+    assert "was cut at 50000 characters" in text
+
+
+def test_the_dimension_of_the_entity_asked_for_is_the_group_by(client, semantic_layer):
+    """`supplier__country` comes first; the question says whose country."""
+    semantic_layer.dimensions = (
+        "name,type,grains,entity_path\n"
+        "supplier__country,categorical,,supplier\n"
+        "customer__country,categorical,,customer\n"
+    )
+
+    ask(client, "revenue by customer country")
+
+    assert semantic_layer.called("query_metrics")[0]["group_by"] == [
+        "customer__country"
+    ]
+
+
+def test_a_breakdown_two_dimensions_could_mean_is_asked_back(client, semantic_layer):
+    semantic_layer.dimensions = (
+        "name,type,grains,entity_path\n"
+        "supplier__country,categorical,,supplier\n"
+        "customer__country,categorical,,customer\n"
+    )
+
+    text = parts_by_type(ask(client, "revenue by country"))["text"][0]["text"]
+
+    assert "supplier country, customer country" in text
+    assert text.endswith("Which one?")
+    assert semantic_layer.called("query_metrics") == []

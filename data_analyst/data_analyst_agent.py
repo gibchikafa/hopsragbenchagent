@@ -102,8 +102,10 @@ from hopsworks_agents.protocol import (  # noqa: E402
 
 try:  # an agent image built before the SDK had the semantic layer tools
     from hopsworks_agents.protocol import semantic_tools  # noqa: E402
+    from hopsworks_agents.protocol.semantic import split_notes  # noqa: E402
 except ImportError:  # pragma: no cover - depends on the image
     semantic_tools = None
+    split_notes = None
 
 
 #: How the Hopsworks chat panel inlines a text attachment into the message.
@@ -181,9 +183,6 @@ SQL_WORDS = ("sql", "how is", "how are", "computed", "calculated", "defined")
 #: How many rows a metric query asks for. More groups than this and the
 #: summary says it describes only the rows it was given.
 METRIC_ROW_LIMIT = 1000
-#: What the tools end an answer with when there is something to know about
-#: its rows: a note, or the line saying the answer was cut.
-TOOL_NOTE_PREFIXES = ("Note: ", "... cut at")
 #: Whole-sentence statements about the person, kept as facts without being
 #: told to. The key names what the fact is, as the memory tab shows it.
 INTRODUCTIONS: list[tuple[str, re.Pattern[str]]] = [
@@ -775,17 +774,14 @@ async def _tool(name: str, **arguments) -> str:
 
 
 def _tool_notes(text: str) -> tuple[str, list[str]]:
-    """A tool's answer split into its rows and the notes after them.
+    """A tool's answer split into its CSV and the notes after it.
 
-    A note is a line the tool adds after the CSV: that an older build answered,
-    that the row limit cut the result, that the answer itself was cut. Read as
-    CSV it would be one more row, a country called "Note: ..." with no revenue.
+    A note is what a tool says about its rows: that an older build answered,
+    that the result reached the row limit, that the answer itself was cut.
+    The SDK tells them from the rows, which a prefix cannot: a country may be
+    called "Note: unknown".
     """
-    lines = text.splitlines()
-    notes: list[str] = []
-    while lines and lines[-1].startswith(TOOL_NOTE_PREFIXES):
-        notes.insert(0, lines.pop())
-    return "\n".join(lines) + "\n", notes
+    return split_notes(text)
 
 
 def _tool_rows(text: str, *columns: str) -> pd.DataFrame | None:
@@ -855,24 +851,34 @@ def _breakdown_asked(question: str, mention: tuple[str, int, int]) -> str | None
     return " ".join(words) or None
 
 
-def _metric_group_by(asked: str, dimensions: pd.DataFrame) -> str | None:
-    """The group-by the words name: a period of `metric_time`, or a dimension by its last name.
+def _metric_group_by(
+    asked: str, dimensions: pd.DataFrame
+) -> tuple[str | None, list[str]]:
+    """The group-by the words name, or the dimensions they could mean when they name more than one.
 
-    `customer__country` is "country" to the person asking, so the part after
-    the entity is what is looked for.
+    A period of `metric_time` first. Then a dimension by its whole name:
+    "customer country" is `customer__country`, whichever dimension comes first
+    in the list. Only then by the part after the entity, and only when one
+    dimension ends with it: "country" alone, with a customer's and a
+    supplier's to choose from, is a question back to the person.
     """
     tail = f" {asked} "
-    names = list(dimensions["name"])
-    if "metric_time" in names:
+    names = [name for name in dimensions["name"] if name != "metric_time"]
+    if "metric_time" in list(dimensions["name"]):
         for period in PERIODS:
             if f" {period} " in tail:
-                return f"metric_time__{period}"
-    for name in names:
-        if name == "metric_time":
-            continue
-        if _normalise(name.split("__")[-1]) in tail or _normalise(name) in tail:
-            return name
-    return None
+                return f"metric_time__{period}", []
+    whole = [name for name in names if _normalise(name) in tail]
+    if whole:
+        return max(whole, key=len), []
+    by_last = [name for name in names if _normalise(name.split("__")[-1]) in tail]
+    if len(by_last) == 1:
+        return by_last[0], []
+    return None, by_last
+
+
+def _spoken(dimension: str) -> str:
+    return _normalise(dimension).strip()
 
 
 def _breakdowns(dimensions: pd.DataFrame) -> str:
@@ -931,7 +937,12 @@ async def _from_metrics(ctx, question: str):
         dimensions = _tool_rows(discovered, "name")
         if dimensions is None:
             return discovered, []
-        group = _metric_group_by(asked, dimensions)
+        group, candidates = _metric_group_by(asked, dimensions)
+        if candidates:
+            return (
+                f"{metric} can be broken down by more than one of those: "
+                f"{', '.join(_spoken(c) for c in candidates)}. Which one?"
+            ), []
         if group is None:
             return (
                 f"I cannot break {metric} down by {asked}. It can be broken down "
@@ -954,15 +965,21 @@ async def _from_metrics(ctx, question: str):
         message=f"{metric} by {group}" if group else metric,
         event_id="query-metrics",
     )
+    # One row more than is shown: its presence is what proves there are more groups.
     answer = await _tool(
         "query_metrics",
         metrics=[metric],
         group_by=[group] if group else None,
         order_by=[group] if time_axis else [f"-{metric}"],
-        limit=METRIC_ROW_LIMIT,
+        limit=METRIC_ROW_LIMIT + 1,
     )
     wanted = [group, metric] if group else [metric]
     result = _tool_rows(answer, *wanted)
+    _, notes = _tool_notes(answer) if result is not None else (answer, [])
+    # What the tool said about its rows goes to the person as it was said.
+    caveats = "".join(f"\n\nNote: {note}" for note in notes)
+    # The answer was cut for its size: rows are missing for certain.
+    cut = any("was cut" in note for note in notes)
     if result is None or result.empty:
         await ctx.emit_event(
             "query_metrics",
@@ -970,46 +987,77 @@ async def _from_metrics(ctx, question: str):
             message=answer[:200],
             event_id="query-metrics",
         )
-        return answer if result is None else f"{metric} has no rows.", []
+        if result is None:
+            return answer, []
+        if cut:
+            # Not an empty result: not even its first row fitted.
+            return (
+                f"The answer for {metric} was too large to read. Narrow the "
+                f"question, for example to fewer groups.{caveats}"
+            ), []
+        return f"{metric} has no rows.{caveats}", []
     await ctx.emit_event(
         "query_metrics",
         status="done",
         message=f"{len(result)} row{'' if len(result) == 1 else 's'}",
         event_id="query-metrics",
     )
-    _, notes = _tool_notes(answer)
-    # What the tool said about its rows goes to the person as it was said.
-    caveats = "".join(f"\n\n{note}" for note in notes)
-    result = result[wanted]
+    more = len(result) > METRIC_ROW_LIMIT
+    result = result[wanted].head(METRIC_ROW_LIMIT)
+    # A group with no value is an empty cell, and one empty cell makes pandas
+    # read the column as text, where "9" sorts above "100".
+    result = result.assign(**{metric: pd.to_numeric(result[metric], errors="coerce")})
+    measured = result.dropna(subset=[metric])
     source = f"the {SEMANTIC_PROJECT} semantic project"
     if not group:
-        text = f"{metric}, from {source}: {_fmt(result[metric].iloc[0])}.{caveats}"
+        if measured.empty:
+            return f"{metric}, from {source}, has no value.{caveats}", []
+        text = f"{metric}, from {source}: {_fmt(measured[metric].iloc[0])}.{caveats}"
         return text, [_csv_part(result, f"{metric}.csv")]
     if time_axis:
         # a period reads as its date, not as a timestamp at midnight
         result = result.assign(**{group: result[group].astype(str).str[:10]})
-    # Fewer rows than there are groups: the limit was reached, or the tool
-    # said the result or its answer was cut. The count and the extremes are
-    # then of the rows returned, and are said to be.
-    partial = len(result) >= METRIC_ROW_LIMIT or any("cut" in note for note in notes)
-    by_value = result.sort_values(metric, ascending=False)
-    highest, lowest = by_value.iloc[0], by_value.iloc[-1]
-    if partial:
-        order = "earliest" if time_axis else f"highest by {metric}"
+        measured = result.dropna(subset=[metric])
+    # The semantic layer's own limit is reached by a result that exactly
+    # fills it too, so the tool's note about it proves nothing either way.
+    maybe_more = any("there may be more" in note for note in notes)
+    unmeasured = len(result) - len(measured)
+    without = (
+        f" {unmeasured} group{'' if unmeasured == 1 else 's'} "
+        f"{'has' if unmeasured == 1 else 'have'} no value."
+        if unmeasured
+        else ""
+    )
+    if measured.empty:
         head = (
-            f"{metric} by {group}, from {source}: the first {len(result)} groups, "
-            f"{order}; there are more, so this is not every group and the "
-            "lowest is not known."
+            f"{metric} by {group}, from {source}: none of the {len(result)} "
+            f"group{'' if len(result) == 1 else 's'} has a value."
         )
-        if not time_axis:
-            head += f" Highest: {highest[group]} ({_fmt(highest[metric])})."
     else:
-        head = (
-            f"{metric} by {group}, from {source}: "
-            f"{len(result)} group{'' if len(result) == 1 else 's'}. "
-            f"Highest: {highest[group]} ({_fmt(highest[metric])}). "
-            f"Lowest: {lowest[group]} ({_fmt(lowest[metric])})."
-        )
+        by_value = measured.sort_values(metric, ascending=False)
+        highest, lowest = by_value.iloc[0], by_value.iloc[-1]
+        if more or cut:
+            order = "earliest" if time_axis else f"highest by {metric}"
+            head = (
+                f"{metric} by {group}, from {source}: the first {len(result)} groups, "
+                f"{order}; there are more, so this is not every group and the "
+                "lowest is not known."
+            )
+            if not time_axis:
+                head += f" Highest: {highest[group]} ({_fmt(highest[metric])})."
+        else:
+            head = (
+                f"{metric} by {group}, from {source}: "
+                f"{len(result)} group{'' if len(result) == 1 else 's'}. "
+                f"Highest: {highest[group]} ({_fmt(highest[metric])}). "
+                f"Lowest: {lowest[group]} ({_fmt(lowest[metric])})."
+            )
+            if maybe_more:
+                head += (
+                    " There may be more groups than these, in which case the "
+                    "count and the lowest are of these only."
+                )
+    head += without
     lines = [
         head,
         "",
@@ -1017,7 +1065,7 @@ async def _from_metrics(ctx, question: str):
         "| --- | --- |",
     ]
     lines += [
-        f"| {row[group]} | {_fmt(row[metric])} |"
+        f"| {row[group]} | {'' if pd.isna(row[metric]) else _fmt(row[metric])} |"
         for _, row in result.head(MAX_GROUPS_IN_TEXT).iterrows()
     ]
     if len(result) > MAX_GROUPS_IN_TEXT:
@@ -1025,12 +1073,15 @@ async def _from_metrics(ctx, question: str):
             f"| ... | {len(result) - MAX_GROUPS_IN_TEXT} more in the attached CSV |"
         )
     title = f"{metric} by {group}"
+    stem = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_").lower()
+    if measured.empty:
+        # nothing to draw
+        return "\n".join(lines) + caveats, [_csv_part(result, f"{stem}.csv")]
     await ctx.emit_event(
         "render_chart", status="running", message=title, event_id="chart"
     )
-    png = _chart_png(result, title, time_axis=time_axis)
+    png = _chart_png(measured, title, time_axis=time_axis)
     await ctx.emit_event("render_chart", status="done", message=title, event_id="chart")
-    stem = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_").lower()
     return "\n".join(lines) + caveats, [
         ImageContent(
             media_type="image/png", data=base64.b64encode(png).decode("ascii")

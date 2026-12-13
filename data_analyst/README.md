@@ -133,15 +133,12 @@ METRIC_TOOLS = {tool.__name__: tool for tool in semantic_tools("plain", SEMANTIC
 | "what is the revenue" | `query_metrics` | the total |
 | "how is revenue by country computed" | `get_metrics_compiled_sql` | the SQL |
 
-- A metric is found by its name or its label, the longest one the question spells: "revenue per order" is `revenue_per_order`, not `revenue`. A dimension is found by the part after its entity: `customer__country` is "country".
+- A metric is found by its name or its label, the longest one the question spells: "revenue per order" is `revenue_per_order`, not `revenue`.
+- A dimension is found by its whole name first: "customer country" is `customer__country`. The part after the entity is enough only when one dimension ends with it; "country", with a customer's and a supplier's to choose from, is asked back.
 - A breakdown the metric does not have is said, with the ones it has; the total is never given in its place.
-- A query asks for up to 1,000 groups. At that many, or when the tool says the result was cut, the summary describes the rows it was given and claims no count and no lowest.
-- A `Note: ` line the tool adds after its rows, such as an older build having answered, is passed on as a caveat and is not read as a row.
-- The definitions hold the joins and the aggregations, so the agent writes no SQL.
-- The rules that pick the metric and the group-by stand in for a model. A model-backed agent registers the same tools in its tool list, `semantic_tools("langgraph", SEMANTIC_PROJECT)`, and does the picking itself.
-- The tools never raise: a refused query, or a semantic project with no valid build, comes back as a sentence, which the analyst passes on.
-- A table attached to the message is still analysed as a table.
-- Queries run as the user who started the deployment, whoever is in the conversation: everyone who can reach the agent sees what that user can read.
+- A query asks for one group more than the 1,000 it shows, and that extra row is what proves there are more: the summary then claims no count and no lowest. When only the semantic layer's own row limit was reached, it says there may be more.
+- Values are ranked as numbers, and a group with no value is counted but not ranked.
+- What a tool says about its rows after them, such as an older build having answered, is split off with the SDK's `split_notes` and passed on as a caveat. An answer cut before its first row is said to be too large, not empty.
 
 Set the variable as a global user environment variable, as the other examples set their keys, so the deployment inherits it. Without it the analyst behaves as before and calls no tool. It needs an agent image whose SDK has `semantic_tools`; on an older one the variable is ignored.
 
