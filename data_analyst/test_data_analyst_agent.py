@@ -1191,3 +1191,140 @@ def test_a_grain_a_time_dimension_does_not_have_is_said(client, semantic_layer):
         "order__order_ts is not available by quarter. It is available by: day, week, month."
     )
     assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_metric_typed_out_is_not_matched_by_a_part_of_it(client, semantic_layer):
+    """`total_revenue` is past the cut; the `revenue` inside it is not what was asked for."""
+    semantic_layer.listing = (
+        "name,type,label,description,tags\nrevenue,simple,Revenue,,\n\n" + CUT + "\n"
+    )
+
+    text = parts_by_type(ask(client, "what is total_revenue?"))["text"][0]["text"]
+
+    assert text.startswith("total_revenue is not among the first 1 metrics")
+    assert CUT in text
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_words_that_may_be_a_longer_name_are_asked_back_in_a_cut_list(
+    client, semantic_layer
+):
+    semantic_layer.listing = (
+        "name,type,label,description,tags\nrevenue,simple,Revenue,,\n\n" + CUT + "\n"
+    )
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\norder,categorical,,,\n"
+    )
+
+    for question in ("what is revenue per order?", "what is total revenue?"):
+        text = parts_by_type(ask(client, question))["text"][0]["text"]
+        assert text.startswith(
+            "The question may name revenue, or a metric with a longer name"
+        )
+
+    assert semantic_layer.called("query_metrics") == []
+    assert semantic_layer.called("get_dimensions") == []
+
+
+def test_a_metric_typed_out_that_the_whole_list_lacks_is_not_another_metric(
+    client, semantic_layer
+):
+    ask(client, "what is total_revenue?")
+
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_dimension_past_the_cut_is_not_the_calendar(client, semantic_layer):
+    """`customer__fiscal_year` is past the cut; "year" alone would be the calendar's."""
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "metric_time,time,day week month year,,\n\n" + CUT + "\n"
+    )
+
+    text = parts_by_type(ask(client, "revenue by customer fiscal year"))["text"][0][
+        "text"
+    ]
+
+    assert text.startswith(
+        "I could not find customer fiscal year among the first 1 dim"
+    )
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_the_calendar_is_meant_only_when_nothing_else_is_named(client, semantic_layer):
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "metric_time,time,day week month year,,\n"
+    )
+    semantic_layer.query_answer = "metric_time__year,revenue\n2026-01-01 00:00:00,30\n"
+
+    refused = parts_by_type(ask(client, "revenue by customer fiscal year"))["text"][0][
+        "text"
+    ]
+    ask(client, "revenue by year")
+    ask(client, "revenue by metric_time__year")
+    ask(client, "revenue by calendar year")
+
+    assert refused.startswith("I cannot break revenue down by customer fiscal year.")
+    assert [call["group_by"] for call in semantic_layer.called("query_metrics")] == [
+        ["metric_time__year"]
+    ] * 3
+
+
+HOURLY_DIMENSIONS = (
+    "name,type,granularities,entity_path,description\n"
+    "metric_time,time,day week month,,\n"
+    "order__order_ts,time,minute hour day week,order,\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("asked", "group_by"),
+    [
+        ("order__order_ts__hour", "order__order_ts__hour"),
+        ("order_ts per week", "order__order_ts__week"),
+        ("order ts by hour", "order__order_ts__hour"),
+        # the month of the year, not a bucket per month: passed on as typed
+        ("order__order_ts__extract_month", "order__order_ts__extract_month"),
+        ("order__order_ts", "order__order_ts"),
+    ],
+)
+def test_what_is_asked_of_a_named_time_dimension_is_what_is_queried(
+    client, semantic_layer, asked, group_by
+):
+    semantic_layer.dimensions = HOURLY_DIMENSIONS
+    semantic_layer.query_answer = f"{group_by},revenue\n2026-01-05 10:00:00,10\n"
+
+    ask(client, f"revenue by {asked}")
+
+    assert semantic_layer.called("query_metrics")[0]["group_by"] == [group_by]
+
+
+def test_words_about_a_time_dimension_that_are_not_a_grain_are_not_guessed(
+    client, semantic_layer
+):
+    semantic_layer.dimensions = HOURLY_DIMENSIONS
+
+    text = parts_by_type(ask(client, "revenue by order order ts extract month"))[
+        "text"
+    ][0]["text"]
+
+    assert text.startswith(
+        'I cannot tell what "extract month" asks of order__order_ts.'
+    )
+    assert "order__order_ts__extract_month" in text
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_typed_group_by_that_names_no_dimension_resolves_to_none(
+    client, semantic_layer
+):
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "supplier__country,categorical,,supplier,\n"
+    )
+
+    text = parts_by_type(ask(client, "revenue by customer__country"))["text"][0]["text"]
+
+    assert text.startswith("I cannot break revenue down by customer country.")
+    assert semantic_layer.called("query_metrics") == []

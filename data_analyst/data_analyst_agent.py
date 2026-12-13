@@ -868,46 +868,132 @@ class _GroupBy:
         self.candidates = list(candidates)
         self.refusal = refusal
         self.whole_name = whole_name
+        #: the dimension the words matched by the end of its name only
+        self.by_end = None
 
 
-def _with_grain(name: str, tail: str, dimensions: pd.DataFrame) -> _GroupBy | None:
-    """A time dimension with the grain the words ask for: `order__order_ts__week`.
+#: The grains the semantic layer buckets a time dimension by.
+GRAINS = (
+    "nanosecond",
+    "microsecond",
+    "millisecond",
+    "second",
+    "minute",
+    "hour",
+    "day",
+    "week",
+    "month",
+    "quarter",
+    "year",
+)
+#: An identifier as it is typed, underscores and all: `total_revenue`, `order__order_ts__week`.
+_IDENTIFIER = re.compile(r"[a-z0-9]+(?:_+[a-z0-9]+)+")
+#: Words of a breakdown that name nothing.
+_BREAKDOWN_FILLER = frozenset("a and by calendar each every per the".split())
 
-    Without it the semantic layer answers at the dimension's default grain,
-    and a weekly question gets daily rows. None when the dimension is not a
-    time dimension or the words ask for no grain.
-    """
+
+def _identifiers(text: str) -> list[str]:
+    """The identifiers typed in the text, as typed. Prose is read loosely; these are not."""
+    return _IDENTIFIER.findall(text.lower())
+
+
+def _advertised_grains(name: str, dimensions: pd.DataFrame) -> list[str]:
     row = dimensions[dimensions["name"] == name].iloc[0]
-    if str(row.get("type", "")).lower() != "time":
-        return None
-    rest = tail.replace(_normalise(name), " ", 1)
-    grain = next((p for p in PERIODS if f" {p} " in rest), None)
-    if grain is None:
-        return None
-    grains = str(row.get("granularities", "")).lower().split()
-    if grains and grain not in grains:
-        return _GroupBy(
-            refusal=(
-                f"{name} is not available by {grain}. It is available by: "
-                f"{', '.join(grains)}."
-            )
+    return str(row.get("granularities", "")).lower().split()
+
+
+def _refused_grain(name: str, grain: str, grains: list[str]) -> _GroupBy:
+    return _GroupBy(
+        refusal=(
+            f"{name} is not available by {grain}. It is available by: "
+            f"{', '.join(grains)}."
         )
-    return _GroupBy(group=f"{name}__{grain}", whole_name=True)
+    )
 
 
-def _metric_group_by(asked: str, dimensions: pd.DataFrame) -> _GroupBy:
+def _with_grain(
+    name: str, phrase: str, tail: str, dimensions: pd.DataFrame
+) -> _GroupBy | None:
+    """What the words beside a dimension's name add to it, `phrase` being how they spelled the name.
+
+    A time dimension takes the grain they ask for, `order__order_ts__week`:
+    without it the semantic layer answers at the dimension's default grain,
+    and a weekly question gets daily rows. Words that are neither a grain nor
+    filler are not guessed at: "extract month" is the month of the year, not
+    a bucket per month, and is refused rather than turned into one. None
+    when the words add nothing.
+    """
+    rest = [
+        word
+        for word in tail.replace(phrase, " ", 1).split()
+        if word not in _BREAKDOWN_FILLER
+    ]
+    if not rest:
+        return None
+    row = dimensions[dimensions["name"] == name].iloc[0]
+    grains = _advertised_grains(name, dimensions)
+    time = str(row.get("type", "")).lower() == "time"
+    if time and len(rest) == 1 and rest[0] in GRAINS:
+        if grains and rest[0] not in grains:
+            return _refused_grain(name, rest[0], grains)
+        return _GroupBy(group=f"{name}__{rest[0]}", whole_name=True)
+    available = f" It is available by: {', '.join(grains)}." if time and grains else ""
+    return _GroupBy(
+        refusal=(
+            f'I cannot tell what "{" ".join(rest)}" asks of {name}.{available} '
+            "For anything else, such as a date part, ask with the group-by "
+            f"spelled out, as in {name}__extract_month."
+        )
+    )
+
+
+def _typed_group_by(
+    identifiers: list[str], dimensions: pd.DataFrame
+) -> _GroupBy | None:
+    """The group-by typed as an identifier, passed on as typed. None when none was typed.
+
+    `order__order_ts__hour` and `order__order_ts__extract_month` are whole
+    group-bys already: nothing is read into them and nothing is dropped, and
+    the semantic layer says what it does not accept. One that names no
+    dimension of the list resolves to nothing, and never to a dimension
+    whose name its words happen to end with.
+    """
+    typed = [token for token in identifiers if "__" in token]
+    if not typed:
+        return None
+    names = sorted(dimensions["name"], key=len, reverse=True)
+    for token in typed:
+        for name in names:
+            if token == name:
+                return _GroupBy(group=token, whole_name=True)
+            if token.startswith(name + "__"):
+                suffix = token[len(name) + 2 :]
+                grains = _advertised_grains(name, dimensions)
+                if suffix in GRAINS and grains and suffix not in grains:
+                    return _refused_grain(name, suffix, grains)
+                return _GroupBy(group=token, whole_name=True)
+    return _GroupBy()
+
+
+def _metric_group_by(
+    asked: str, dimensions: pd.DataFrame, identifiers: list[str] = ()
+) -> _GroupBy:
     """The group-by the words name, or the ones they could mean when they name more than one.
 
-    A dimension by its whole name first: "customer fiscal year" is
+    A group-by typed as an identifier is taken as typed. In prose, a
+    dimension by its whole name first: "customer fiscal year" is
     `customer__fiscal_year`, whichever dimension comes first in the list and
-    whatever period its name ends with. A time dimension takes the grain the
-    words add to its name. Then by the part after the entity, the longest
-    one the words spell, when one dimension ends with it: "country" alone,
-    with a customer's and a supplier's to choose from, is a question back to
-    the person. A period of `metric_time` only when no dimension is named:
-    "by year" is the calendar year, unless a dimension is itself called
-    `year`, and then that is asked back too.
+    whatever period its name ends with. Then by the part after the entity,
+    the longest one the words spell, when one dimension ends with it:
+    "country" alone, with a customer's and a supplier's to choose from, is a
+    question back to the person. A time dimension takes the grain the words
+    add to its name. A period of `metric_time` only when the words name
+    nothing else: "by year" is the calendar year, "by customer fiscal year"
+    is not, and a dimension itself called `year` is asked back.
     """
+    typed = _typed_group_by(list(identifiers), dimensions)
+    if typed is not None:
+        return typed
     tail = f" {asked} "
     names = [name for name in dimensions["name"] if name != "metric_time"]
     period = None
@@ -916,7 +1002,7 @@ def _metric_group_by(asked: str, dimensions: pd.DataFrame) -> _GroupBy:
     whole = [name for name in names if _normalise(name) in tail]
     if whole:
         name = max(whole, key=len)
-        return _with_grain(name, tail, dimensions) or _GroupBy(
+        return _with_grain(name, _normalise(name), tail, dimensions) or _GroupBy(
             group=name, whole_name=True
         )
     by_last = [name for name in names if _normalise(name.split("__")[-1]) in tail]
@@ -925,19 +1011,35 @@ def _metric_group_by(asked: str, dimensions: pd.DataFrame) -> _GroupBy:
         by_last = [name for name in by_last if len(name.split("__")[-1]) == longest]
         if period and by_last[0].split("__")[-1] == period:
             return _GroupBy(candidates=[*by_last, f"metric_time__{period}"])
-        if len(by_last) == 1:
-            return _GroupBy(group=by_last[0])
-        return _GroupBy(candidates=by_last)
+        if len(by_last) > 1:
+            return _GroupBy(candidates=by_last)
+        name = by_last[0]
+        resolved = _with_grain(
+            name, _normalise(name.split("__")[-1]), tail, dimensions
+        ) or _GroupBy(group=name)
+        # a grain added to a name spelled by its end is still not a whole name
+        resolved.whole_name = False
+        resolved.by_end = name
+        return resolved
     if period:
-        return _GroupBy(group=f"metric_time__{period}", whole_name=True)
+        # The calendar only when nothing else is asked for: the words left
+        # over in "customer fiscal year" name a dimension that is not here.
+        others = [
+            word
+            for word in tail.split()
+            if word not in _BREAKDOWN_FILLER and word not in (period, "metric", "time")
+        ]
+        if not others:
+            return _GroupBy(group=f"metric_time__{period}", whole_name=True)
     return _GroupBy()
 
 
 #: Words beside a metric's name that are not part of a longer metric's name.
+#: Not "total" or "per": `total_revenue` and `revenue_per_order` are names.
 _FILLER = frozenset(
     "a an and are by calculated computed defined did do does for give how in is "
-    "me much my of our over per please s show sql tell the total was were what "
-    "whats which".split()
+    "me much my of our over please s show sql tell the was were what whats "
+    "which".split()
 )
 
 
@@ -953,6 +1055,36 @@ def _named_alone(question: str, mention: tuple[str, int, int]) -> bool:
     before = text[:start].split()
     after = text[end:].split()
     return (not before or before[-1] in _FILLER) and (not after or after[0] in _FILLER)
+
+
+def _typed_over(question: str, mention: tuple[str, int, int]) -> str | None:
+    """The identifier typed in the question that a metric's mention is only a part of.
+
+    `total_revenue` typed out is that metric and no other: the `revenue`
+    inside it is not what was asked for, whether or not the list has a
+    `total_revenue`.
+    """
+    text = _normalise(question)
+    _, start, end = mention
+    for token in _identifiers(question):
+        if "__" in token:
+            continue
+        spelled = _normalise(token)
+        at = text.find(spelled)
+        if at < 0:
+            continue
+        token_start, token_end = at + 1, at + len(spelled) - 1
+        if (
+            token_start <= start
+            and end <= token_end
+            and (start, end)
+            != (
+                token_start,
+                token_end,
+            )
+        ):
+            return token
+    return None
 
 
 def _measure(value: str) -> Decimal | None:
@@ -1035,6 +1167,17 @@ async def _from_metrics(ctx, question: str):
                 f"so it may be one that was left out.{catalog_caveats}"
             ), []
         return None
+    # An identifier typed out is not matched by a part of it.
+    typed = _typed_over(question, mentions[0])
+    if typed and _cut_note(catalog_notes):
+        return (
+            f"{typed} is not among the first {len(metrics)} metrics of the "
+            f"{SEMANTIC_PROJECT} semantic project. The list was cut, so it may be "
+            f"one that was left out.{catalog_caveats}"
+        ), []
+    mentions = [m for m in mentions if not _typed_over(question, m)]
+    if not mentions:
+        return None
     # one metric per answer: a chart of one number against one dimension
     metric = mentions[0][0]
     if _cut_note(catalog_notes) and not _named_alone(question, mentions[0]):
@@ -1054,24 +1197,29 @@ async def _from_metrics(ctx, question: str):
         dimensions = _tool_rows(discovered, "name")
         if dimensions is None:
             return discovered, []
-        resolved = _metric_group_by(asked, dimensions)
+        # what is typed after the metric: an identifier there is a group-by
+        after_metric = _normalise(question)[mentions[0][2] :]
+        typed_group_bys = [
+            token
+            for token in _identifiers(question)
+            if _normalise(token).strip() in after_metric
+        ]
+        resolved = _metric_group_by(asked, dimensions, typed_group_bys)
         group, candidates = resolved.group, resolved.candidates
         _, dimension_notes = _tool_notes(discovered)
         dimension_caveats = "".join(f"\n\nNote: {note}" for note in dimension_notes)
-        if resolved.refusal:
-            return resolved.refusal, []
-        if _cut_note(dimension_notes) and (
-            candidates or (group and not resolved.whole_name)
-        ):
+        if _cut_note(dimension_notes) and (candidates or resolved.by_end):
             # The end of a name is not the name: with part of the list,
             # "customer country" would be answered with a supplier's.
-            seen = candidates or [group]
+            seen = candidates or [resolved.by_end]
             return (
                 f"I found {', '.join(_spoken(c) for c in seen)} for {asked}, but the "
                 f"list of dimensions of {metric} was cut after {len(dimensions)}, so "
                 "another may be meant. Ask for the dimension by its whole name."
                 + dimension_caveats
             ), []
+        if resolved.refusal:
+            return resolved.refusal, []
         if candidates:
             return (
                 f"{metric} can be broken down by more than one of those: "
