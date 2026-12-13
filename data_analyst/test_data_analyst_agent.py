@@ -561,6 +561,7 @@ METRICS_CSV = (
     "name,type,label,description,tags\n"
     "revenue,simple,Revenue,Paid order amounts,\n"
     "orders,simple,Order count,,\n"
+    "revenue_per_order,ratio,Revenue per order,,\n"
 )
 DIMENSIONS_CSV = (
     "name,type,granularities,entity_path,description\n"
@@ -581,6 +582,8 @@ class FakeSemanticLayer:
         self.calls: list[tuple[str, dict]] = []
         self.listing = METRICS_CSV
         self.query_answer: str | None = None
+        self.dimensions = DIMENSIONS_CSV
+        self.limits: list[int | None] = []
 
     def tools(self) -> dict:
         return {
@@ -599,17 +602,20 @@ class FakeSemanticLayer:
 
     def get_dimensions(self, metrics):
         self.calls.append(("get_dimensions", {"metrics": metrics}))
-        return DIMENSIONS_CSV
+        return self.dimensions
 
-    def query_metrics(self, metrics, group_by=None, order_by=None):
+    def query_metrics(self, metrics, group_by=None, order_by=None, limit=None):
         self.calls.append(
             (
                 "query_metrics",
                 {"metrics": metrics, "group_by": group_by, "order_by": order_by},
             )
         )
+        self.limits.append(limit)
         if self.query_answer is not None:
             return self.query_answer
+        if metrics == ["revenue_per_order"]:
+            return "revenue_per_order\n49.0\n"
         if group_by == ["customer__country"]:
             return "customer__country,revenue\nSE,190.75\nUS,125.75\nDE,75.5\n"
         if group_by == ["metric_time__month"]:
@@ -707,7 +713,7 @@ def test_the_metrics_are_listed(client, semantic_layer):
     parts = parts_by_type(ask(client, "what metrics are there?"))
 
     text = parts["text"][0]["text"]
-    assert text.startswith("The sales semantic project serves 2 metrics:")
+    assert text.startswith("The sales semantic project serves 3 metrics:")
     assert "| revenue | Revenue | Paid order amounts |" in text
     assert parts["file"][0]["name"] == "metrics.csv"
     assert semantic_layer.called("query_metrics") == []
@@ -756,3 +762,101 @@ def test_a_question_that_names_no_metric_falls_through_to_the_help(
     text = parts_by_type(response.json())["text"][0]["text"]
     assert "Attach a CSV" in text
     assert "sales semantic project" in text
+
+
+def test_the_longest_metric_name_in_the_question_is_the_metric(client, semantic_layer):
+    """`revenue` and `revenue_per_order` both start where the question says "revenue"."""
+    parts = parts_by_type(ask(client, "What is revenue per order?"))
+
+    assert semantic_layer.called("query_metrics") == [
+        {
+            "metrics": ["revenue_per_order"],
+            "group_by": None,
+            "order_by": ["-revenue_per_order"],
+        }
+    ]
+    assert parts["text"][0]["text"] == (
+        "revenue_per_order, from the sales semantic project: 49."
+    )
+    # "per order" is the metric's name, not a breakdown to look up
+    assert semantic_layer.called("get_dimensions") == []
+
+
+def test_a_breakdown_the_metric_does_not_have_is_said_not_dropped(
+    client, semantic_layer
+):
+    parts = parts_by_type(ask(client, "revenue by department"))
+
+    text = parts["text"][0]["text"]
+    assert text.startswith("I cannot break revenue down by department.")
+    assert "country" in text and "month" in text
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_dimensions_that_cannot_be_read_are_said_not_taken_for_a_total(
+    client, semantic_layer
+):
+    semantic_layer.dimensions = "The semantic layer could not answer: timed out."
+
+    parts = parts_by_type(ask(client, "revenue by country"))
+
+    assert parts["text"][0]["text"] == semantic_layer.dimensions
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_metric_query_asks_for_more_rows_than_the_tools_default(
+    client, semantic_layer, example
+):
+    ask(client, "revenue by country")
+
+    assert semantic_layer.limits == [example.METRIC_ROW_LIMIT]
+    assert example.METRIC_ROW_LIMIT > 100
+
+
+def test_a_result_at_the_row_limit_does_not_claim_a_count_or_a_lowest(
+    client, semantic_layer, example, monkeypatch
+):
+    monkeypatch.setattr(example, "METRIC_ROW_LIMIT", 3)
+
+    text = parts_by_type(ask(client, "revenue by country"))["text"][0]["text"]
+
+    assert "the first 3 groups, highest by revenue; there are more" in text
+    assert "Highest: SE (190.75)" in text
+    assert "Lowest" not in text.split("\n")[0]
+    assert "3 groups." not in text
+
+
+def test_a_note_after_the_rows_is_a_caveat_not_a_row(client, semantic_layer):
+    note = (
+        "Note: the newest definitions of this semantic project have not compiled, "
+        "so an older build answered."
+    )
+    semantic_layer.query_answer = (
+        "customer__country,revenue\nSE,190.75\nDE,75.5\n" + note + "\n"
+    )
+
+    parts = parts_by_type(ask(client, "revenue by country"))
+
+    text = parts["text"][0]["text"]
+    assert "2 groups." in text
+    assert "Lowest: DE (75.5)" in text
+    assert text.endswith(note)
+    assert decoded_csv(parts["file"][0]) == [
+        ["customer__country", "revenue"],
+        ["SE", "190.75"],
+        ["DE", "75.5"],
+    ]
+
+
+def test_a_result_the_tool_says_was_cut_is_summarised_as_partial(
+    client, semantic_layer
+):
+    semantic_layer.query_answer = (
+        "customer__country,revenue\nSE,190.75\nDE,75.5\n"
+        "Note: the result was cut at the semantic layer's row limit, so rows are missing.\n"
+    )
+
+    text = parts_by_type(ask(client, "revenue by country"))["text"][0]["text"]
+
+    assert "the first 2 groups" in text
+    assert "rows are missing" in text

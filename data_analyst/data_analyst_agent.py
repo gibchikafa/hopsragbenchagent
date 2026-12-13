@@ -178,6 +178,12 @@ LIST_METRICS_WORDS = (
     "available metrics",
 )
 SQL_WORDS = ("sql", "how is", "how are", "computed", "calculated", "defined")
+#: How many rows a metric query asks for. More groups than this and the
+#: summary says it describes only the rows it was given.
+METRIC_ROW_LIMIT = 1000
+#: What the tools end an answer with when there is something to know about
+#: its rows: a note, or the line saying the answer was cut.
+TOOL_NOTE_PREFIXES = ("Note: ", "... cut at")
 #: Whole-sentence statements about the person, kept as facts without being
 #: told to. The key names what the fact is, as the memory tab shows it.
 INTRODUCTIONS: list[tuple[str, re.Pattern[str]]] = [
@@ -768,59 +774,116 @@ async def _tool(name: str, **arguments) -> str:
     return await asyncio.to_thread(METRIC_TOOLS[name], **arguments)
 
 
+def _tool_notes(text: str) -> tuple[str, list[str]]:
+    """A tool's answer split into its rows and the notes after them.
+
+    A note is a line the tool adds after the CSV: that an older build answered,
+    that the row limit cut the result, that the answer itself was cut. Read as
+    CSV it would be one more row, a country called "Note: ..." with no revenue.
+    """
+    lines = text.splitlines()
+    notes: list[str] = []
+    while lines and lines[-1].startswith(TOOL_NOTE_PREFIXES):
+        notes.insert(0, lines.pop())
+    return "\n".join(lines) + "\n", notes
+
+
 def _tool_rows(text: str, *columns: str) -> pd.DataFrame | None:
-    """A tool's CSV answer as a table, or None when it answered with a sentence.
+    """The rows of a tool's CSV answer, or None when it answered with a sentence.
 
     The tools never raise: a refused query or a semantic project with no valid
     build comes back as a sentence saying what was wrong. A model reads it and
     acts; here it is told from an answer by the columns the answer must have.
     """
+    rows, _ = _tool_notes(text)
     try:
-        frame = pd.read_csv(io.StringIO(text), keep_default_na=False)
+        frame = pd.read_csv(io.StringIO(rows), keep_default_na=False)
     except Exception:  # noqa: BLE001 -- a sentence is not CSV
         return None
     if not set(columns) <= set(frame.columns):
         return None
-    # the line a cut answer ends with is not a row
-    return frame[~frame.iloc[:, 0].astype(str).str.startswith("... cut at")]
+    return frame
 
 
-def _named(question: str, names: list[str], labels: list[str]) -> list[str]:
-    """The names the question mentions, by name or label, in the order it mentions them."""
-    text = _normalise(question)
-    found: dict[str, int] = {}
-    for name, label in zip(names, labels, strict=False):
-        positions = [
-            text.find(_normalise(spelling))
-            for spelling in (name, label)
-            if spelling and _normalise(spelling).strip()
-        ]
-        positions = [position for position in positions if position >= 0]
-        if positions:
-            found[name] = min(positions)
-    return sorted(found, key=found.get)
+def _named(
+    question: str, names: list[str], labels: list[str]
+) -> list[tuple[str, int, int]]:
+    """The names the question mentions, by name or label, each with where: (name, start, end).
 
-
-def _metric_group_by(question: str, dimensions: pd.DataFrame) -> str | None:
-    """The group-by the question asks for: a period of `metric_time`, or a dimension by its last name.
-
-    `customer__country` is "country" to the person asking, so the part after
-    the entity is what is looked for after "by" or "per".
+    The longest mention wins where two overlap: "revenue per order" names the
+    metric `revenue_per_order`, not `revenue` followed by a group-by.
     """
     text = _normalise(question)
-    asked = re.search(r" (?:by|per) (.+)$", text)
+    mentions: list[tuple[int, int, str]] = []
+    for name, label in zip(names, labels, strict=False):
+        for spelling in (name, label):
+            wanted = _normalise(spelling or "")
+            if not wanted.strip():
+                continue
+            start = text.find(wanted)
+            if start >= 0:
+                # the padding spaces are the word boundaries, not part of the mention
+                mentions.append((start + 1, start + len(wanted) - 1, name))
+    kept: list[tuple[str, int, int]] = []
+    for start, end, name in sorted(mentions, key=lambda m: (m[0], m[0] - m[1])):
+        if any(
+            start < other_end and other_start < end
+            for _, other_start, other_end in kept
+        ):
+            continue
+        kept.append((name, start, end))
+    return kept
+
+
+def _breakdown_asked(question: str, mention: tuple[str, int, int]) -> str | None:
+    """What the question asks the metric to be broken down by, as the words after "by" or "per".
+
+    The metric's own words are taken out first: the "per order" of "revenue
+    per order" is the metric's name, not a breakdown.
+    """
+    text = _normalise(question)
+    _, start, end = mention
+    rest = text[:start] + " " + text[end:]
+    asked = re.search(r" (?:by|per) (.+)$", rest)
     if asked is None:
         return None
-    tail = " " + asked.group(1)
+    words = [
+        w
+        for w in asked.group(1).split()
+        if w not in ("computed", "calculated", "defined")
+    ]
+    return " ".join(words) or None
+
+
+def _metric_group_by(asked: str, dimensions: pd.DataFrame) -> str | None:
+    """The group-by the words name: a period of `metric_time`, or a dimension by its last name.
+
+    `customer__country` is "country" to the person asking, so the part after
+    the entity is what is looked for.
+    """
+    tail = f" {asked} "
     names = list(dimensions["name"])
     if "metric_time" in names:
         for period in PERIODS:
             if f" {period} " in tail:
                 return f"metric_time__{period}"
     for name in names:
+        if name == "metric_time":
+            continue
         if _normalise(name.split("__")[-1]) in tail or _normalise(name) in tail:
             return name
     return None
+
+
+def _breakdowns(dimensions: pd.DataFrame) -> str:
+    """What a metric can be broken down by, as the person would say it."""
+    names = []
+    for name in dimensions["name"]:
+        if name == "metric_time":
+            names += list(PERIODS)
+        else:
+            names.append(name.split("__")[-1])
+    return ", ".join(dict.fromkeys(names))
 
 
 async def _from_metrics(ctx, question: str):
@@ -854,13 +917,26 @@ async def _from_metrics(ctx, question: str):
         ]
         return "\n".join(lines), [_csv_part(metrics, "metrics.csv")]
 
-    asked = _named(question, list(metrics["name"]), list(metrics["label"]))
-    if not asked:
+    mentions = _named(question, list(metrics["name"]), list(metrics["label"]))
+    if not mentions:
         return None
     # one metric per answer: a chart of one number against one dimension
-    metric = asked[0]
-    dimensions = _tool_rows(await _tool("get_dimensions", metrics=[metric]), "name")
-    group = None if dimensions is None else _metric_group_by(question, dimensions)
+    metric = mentions[0][0]
+    asked = _breakdown_asked(question, mentions[0])
+    group = None
+    if asked is not None:
+        # A breakdown that cannot be resolved is said, never dropped: the total
+        # of a metric is not the answer to "by department".
+        discovered = await _tool("get_dimensions", metrics=[metric])
+        dimensions = _tool_rows(discovered, "name")
+        if dimensions is None:
+            return discovered, []
+        group = _metric_group_by(asked, dimensions)
+        if group is None:
+            return (
+                f"I cannot break {metric} down by {asked}. It can be broken down "
+                f"by: {_breakdowns(dimensions)}."
+            ), []
 
     if any(w in lowered for w in SQL_WORDS):
         sql = await _tool(
@@ -883,6 +959,7 @@ async def _from_metrics(ctx, question: str):
         metrics=[metric],
         group_by=[group] if group else None,
         order_by=[group] if time_axis else [f"-{metric}"],
+        limit=METRIC_ROW_LIMIT,
     )
     wanted = [group, metric] if group else [metric]
     result = _tool_rows(answer, *wanted)
@@ -900,21 +977,41 @@ async def _from_metrics(ctx, question: str):
         message=f"{len(result)} row{'' if len(result) == 1 else 's'}",
         event_id="query-metrics",
     )
+    _, notes = _tool_notes(answer)
+    # What the tool said about its rows goes to the person as it was said.
+    caveats = "".join(f"\n\n{note}" for note in notes)
     result = result[wanted]
     source = f"the {SEMANTIC_PROJECT} semantic project"
     if not group:
-        text = f"{metric}, from {source}: {_fmt(result[metric].iloc[0])}."
+        text = f"{metric}, from {source}: {_fmt(result[metric].iloc[0])}.{caveats}"
         return text, [_csv_part(result, f"{metric}.csv")]
     if time_axis:
         # a period reads as its date, not as a timestamp at midnight
         result = result.assign(**{group: result[group].astype(str).str[:10]})
+    # Fewer rows than there are groups: the limit was reached, or the tool
+    # said the result or its answer was cut. The count and the extremes are
+    # then of the rows returned, and are said to be.
+    partial = len(result) >= METRIC_ROW_LIMIT or any("cut" in note for note in notes)
     by_value = result.sort_values(metric, ascending=False)
     highest, lowest = by_value.iloc[0], by_value.iloc[-1]
+    if partial:
+        order = "earliest" if time_axis else f"highest by {metric}"
+        head = (
+            f"{metric} by {group}, from {source}: the first {len(result)} groups, "
+            f"{order}; there are more, so this is not every group and the "
+            "lowest is not known."
+        )
+        if not time_axis:
+            head += f" Highest: {highest[group]} ({_fmt(highest[metric])})."
+    else:
+        head = (
+            f"{metric} by {group}, from {source}: "
+            f"{len(result)} group{'' if len(result) == 1 else 's'}. "
+            f"Highest: {highest[group]} ({_fmt(highest[metric])}). "
+            f"Lowest: {lowest[group]} ({_fmt(lowest[metric])})."
+        )
     lines = [
-        f"{metric} by {group}, from {source}: "
-        f"{len(result)} group{'' if len(result) == 1 else 's'}. "
-        f"Highest: {highest[group]} ({_fmt(highest[metric])}). "
-        f"Lowest: {lowest[group]} ({_fmt(lowest[metric])}).",
+        head,
         "",
         f"| {group} | {metric} |",
         "| --- | --- |",
@@ -934,7 +1031,7 @@ async def _from_metrics(ctx, question: str):
     png = _chart_png(result, title, time_axis=time_axis)
     await ctx.emit_event("render_chart", status="done", message=title, event_id="chart")
     stem = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_").lower()
-    return "\n".join(lines), [
+    return "\n".join(lines) + caveats, [
         ImageContent(
             media_type="image/png", data=base64.b64encode(png).decode("ascii")
         ),
