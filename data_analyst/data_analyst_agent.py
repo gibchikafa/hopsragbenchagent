@@ -23,6 +23,24 @@ What the example shows of the protocol:
 - Progress events (`ctx.emit_event`) around each step, which the panel shows
   as chips and the trace records on the turn.
 
+Governed metrics, when the deployment names a semantic project
+(`DATA_ANALYST_SEMANTIC_PROJECT`):
+
+- A question that names a metric of that semantic project -- "revenue by
+  country", "orders by month", "how is revenue computed" -- is answered from
+  the semantic layer with the tools of `semantic_tools`, the same ones a
+  model-backed agent puts in its tool list: `list_metrics` to know the
+  metrics, `get_dimensions` for what they can be grouped by, `query_metrics`
+  for the rows and `get_metrics_compiled_sql` for the SQL behind them. The
+  definitions hold the joins and the aggregations, so nothing here writes
+  SQL, and the reply is the same three parts as for an attached table.
+- The rules below stand in for the model: they pick the metric and the
+  group-by out of the question and call the tool. Hand the same tools to a
+  model, `semantic_tools("langgraph", SEMANTIC_PROJECT)`, and it does the
+  picking.
+- A table attached to the message is still analysed as a table: the file the
+  person brought wins over the metric of the same name.
+
 Memory, in three tiers, with no model driving any of it:
 
 - Working memory is the conversation, kept by `ManagedMemoryService` in the
@@ -57,6 +75,7 @@ Memory, in three tiers, with no model driving any of it:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import json
@@ -79,6 +98,12 @@ from hopsworks_agents.protocol import (  # noqa: E402
     ManagedMemoryService,
     TextContent,
 )
+
+
+try:  # an agent image built before the SDK had the semantic layer tools
+    from hopsworks_agents.protocol import semantic_tools  # noqa: E402
+except ImportError:  # pragma: no cover - depends on the image
+    semantic_tools = None
 
 
 #: How the Hopsworks chat panel inlines a text attachment into the message.
@@ -128,6 +153,31 @@ MEMORY_HELP = (
     "prefer -- and I keep it for next time without being asked; ask me what I "
     "know about you whenever you like."
 )
+#: The semantic project whose metrics this deployment answers from, if any.
+SEMANTIC_PROJECT = os.environ.get("DATA_ANALYST_SEMANTIC_PROJECT", "").strip()
+#: The semantic layer tools as bare functions, bound to that semantic project
+#: so no call names it. A model-backed agent registers the same tools in its
+#: framework's type: `semantic_tools("langgraph", SEMANTIC_PROJECT)`.
+METRIC_TOOLS = (
+    {tool.__name__: tool for tool in semantic_tools("plain", SEMANTIC_PROJECT)}
+    if SEMANTIC_PROJECT and semantic_tools is not None
+    else {}
+)
+METRICS_HELP = (
+    "I also answer from the metrics of the {project} semantic project: ask "
+    "'what metrics are there', '<metric> by <dimension>', '<metric> by month' "
+    "or 'how is <metric> computed'."
+)
+LIST_METRICS_WORDS = (
+    "what metrics",
+    "which metrics",
+    "list metrics",
+    "list the metrics",
+    "show metrics",
+    "show the metrics",
+    "available metrics",
+)
+SQL_WORDS = ("sql", "how is", "how are", "computed", "calculated", "defined")
 #: Whole-sentence statements about the person, kept as facts without being
 #: told to. The key names what the fact is, as the memory tab shows it.
 INTRODUCTIONS: list[tuple[str, re.Pattern[str]]] = [
@@ -710,6 +760,188 @@ def _memory_command(ctx, question: str) -> str | None:
 # ── answering ─────────────────────────────────────────────────────────────
 
 
+# ── governed metrics ──────────────────────────────────────────────────────
+
+
+async def _tool(name: str, **arguments) -> str:
+    """Call a semantic layer tool off the event loop: a query takes as long as the engine does."""
+    return await asyncio.to_thread(METRIC_TOOLS[name], **arguments)
+
+
+def _tool_rows(text: str, *columns: str) -> pd.DataFrame | None:
+    """A tool's CSV answer as a table, or None when it answered with a sentence.
+
+    The tools never raise: a refused query or a semantic project with no valid
+    build comes back as a sentence saying what was wrong. A model reads it and
+    acts; here it is told from an answer by the columns the answer must have.
+    """
+    try:
+        frame = pd.read_csv(io.StringIO(text), keep_default_na=False)
+    except Exception:  # noqa: BLE001 -- a sentence is not CSV
+        return None
+    if not set(columns) <= set(frame.columns):
+        return None
+    # the line a cut answer ends with is not a row
+    return frame[~frame.iloc[:, 0].astype(str).str.startswith("... cut at")]
+
+
+def _named(question: str, names: list[str], labels: list[str]) -> list[str]:
+    """The names the question mentions, by name or label, in the order it mentions them."""
+    text = _normalise(question)
+    found: dict[str, int] = {}
+    for name, label in zip(names, labels, strict=False):
+        positions = [
+            text.find(_normalise(spelling))
+            for spelling in (name, label)
+            if spelling and _normalise(spelling).strip()
+        ]
+        positions = [position for position in positions if position >= 0]
+        if positions:
+            found[name] = min(positions)
+    return sorted(found, key=found.get)
+
+
+def _metric_group_by(question: str, dimensions: pd.DataFrame) -> str | None:
+    """The group-by the question asks for: a period of `metric_time`, or a dimension by its last name.
+
+    `customer__country` is "country" to the person asking, so the part after
+    the entity is what is looked for after "by" or "per".
+    """
+    text = _normalise(question)
+    asked = re.search(r" (?:by|per) (.+)$", text)
+    if asked is None:
+        return None
+    tail = " " + asked.group(1)
+    names = list(dimensions["name"])
+    if "metric_time" in names:
+        for period in PERIODS:
+            if f" {period} " in tail:
+                return f"metric_time__{period}"
+    for name in names:
+        if _normalise(name.split("__")[-1]) in tail or _normalise(name) in tail:
+            return name
+    return None
+
+
+async def _from_metrics(ctx, question: str):
+    """The reply to a question about the semantic project's metrics, or None when it asks about none.
+
+    Returns the text and the parts to send after it.
+    """
+    lowered = question.lower()
+    listing = await _tool("list_metrics")
+    metrics = _tool_rows(listing, "name", "label")
+    if metrics is None:
+        # The tool's sentence: no valid build yet, not allowed, or unreachable.
+        # Said only when the question was about metrics; anything else falls
+        # through to the table the person may have.
+        if any(w in lowered for w in LIST_METRICS_WORDS) or "metric" in lowered:
+            return listing, []
+        return None
+    if lowered.strip(" ?.") == "metrics" or any(
+        w in lowered for w in LIST_METRICS_WORDS
+    ):
+        lines = [
+            f"The {SEMANTIC_PROJECT} semantic project serves {len(metrics)} "
+            f"metric{'' if len(metrics) == 1 else 's'}:",
+            "",
+            "| metric | label | description |",
+            "| --- | --- | --- |",
+        ]
+        lines += [
+            f"| {row['name']} | {row['label']} | {row.get('description', '')} |"
+            for _, row in metrics.iterrows()
+        ]
+        return "\n".join(lines), [_csv_part(metrics, "metrics.csv")]
+
+    asked = _named(question, list(metrics["name"]), list(metrics["label"]))
+    if not asked:
+        return None
+    # one metric per answer: a chart of one number against one dimension
+    metric = asked[0]
+    dimensions = _tool_rows(await _tool("get_dimensions", metrics=[metric]), "name")
+    group = None if dimensions is None else _metric_group_by(question, dimensions)
+
+    if any(w in lowered for w in SQL_WORDS):
+        sql = await _tool(
+            "get_metrics_compiled_sql",
+            metrics=[metric],
+            group_by=[group] if group else None,
+        )
+        by = f" by {group}" if group else ""
+        return f"{metric}{by} is computed by this query:\n\n```sql\n{sql}\n```", []
+
+    time_axis = bool(group) and group.startswith("metric_time__")
+    await ctx.emit_event(
+        "query_metrics",
+        status="running",
+        message=f"{metric} by {group}" if group else metric,
+        event_id="query-metrics",
+    )
+    answer = await _tool(
+        "query_metrics",
+        metrics=[metric],
+        group_by=[group] if group else None,
+        order_by=[group] if time_axis else [f"-{metric}"],
+    )
+    wanted = [group, metric] if group else [metric]
+    result = _tool_rows(answer, *wanted)
+    if result is None or result.empty:
+        await ctx.emit_event(
+            "query_metrics",
+            status="failed",
+            message=answer[:200],
+            event_id="query-metrics",
+        )
+        return answer if result is None else f"{metric} has no rows.", []
+    await ctx.emit_event(
+        "query_metrics",
+        status="done",
+        message=f"{len(result)} row{'' if len(result) == 1 else 's'}",
+        event_id="query-metrics",
+    )
+    result = result[wanted]
+    source = f"the {SEMANTIC_PROJECT} semantic project"
+    if not group:
+        text = f"{metric}, from {source}: {_fmt(result[metric].iloc[0])}."
+        return text, [_csv_part(result, f"{metric}.csv")]
+    if time_axis:
+        # a period reads as its date, not as a timestamp at midnight
+        result = result.assign(**{group: result[group].astype(str).str[:10]})
+    by_value = result.sort_values(metric, ascending=False)
+    highest, lowest = by_value.iloc[0], by_value.iloc[-1]
+    lines = [
+        f"{metric} by {group}, from {source}: "
+        f"{len(result)} group{'' if len(result) == 1 else 's'}. "
+        f"Highest: {highest[group]} ({_fmt(highest[metric])}). "
+        f"Lowest: {lowest[group]} ({_fmt(lowest[metric])}).",
+        "",
+        f"| {group} | {metric} |",
+        "| --- | --- |",
+    ]
+    lines += [
+        f"| {row[group]} | {_fmt(row[metric])} |"
+        for _, row in result.head(MAX_GROUPS_IN_TEXT).iterrows()
+    ]
+    if len(result) > MAX_GROUPS_IN_TEXT:
+        lines.append(
+            f"| ... | {len(result) - MAX_GROUPS_IN_TEXT} more in the attached CSV |"
+        )
+    title = f"{metric} by {group}"
+    await ctx.emit_event(
+        "render_chart", status="running", message=title, event_id="chart"
+    )
+    png = _chart_png(result, title, time_axis=time_axis)
+    await ctx.emit_event("render_chart", status="done", message=title, event_id="chart")
+    stem = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_").lower()
+    return "\n".join(lines), [
+        ImageContent(
+            media_type="image/png", data=base64.b64encode(png).decode("ascii")
+        ),
+        _csv_part(result, f"{stem}.csv"),
+    ]
+
+
 def _fmt(number) -> str:
     try:
         return f"{float(number):.2f}".rstrip("0").rstrip(".")
@@ -906,8 +1138,24 @@ async def stream(request, ctx):
         text = greeting + answer
         yield AgentResponse.text(text, usage=_usage(request, text))
         return
+    # A question about a governed metric is answered from the semantic layer,
+    # unless a table came with it: the file the person brought is what they
+    # are asking about.
+    if METRIC_TOOLS and question and not attached:
+        from_metrics = await _from_metrics(ctx, question)
+        if from_metrics is not None:
+            text, parts = from_metrics
+            text = greeting + text
+            for line in text.splitlines(keepends=True):
+                yield line
+            yield AgentResponse.parts(
+                TextContent(text=text), *parts, usage=_usage(request, text)
+            )
+            return
     if table is None:
         text = f"{greeting}{HELP} {MEMORY_HELP}"
+        if METRIC_TOOLS:
+            text += " " + METRICS_HELP.format(project=SEMANTIC_PROJECT)
         yield AgentResponse.text(text, usage=_usage(request, text))
         return
     name, frame, raw = table

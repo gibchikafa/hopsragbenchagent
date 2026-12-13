@@ -553,3 +553,206 @@ def test_two_facts_in_one_clause_and_a_bare_introduction(client):
     assert text.startswith(
         "Noted: name Dana, employer Hopsworks, preference line charts."
     ), text
+
+
+# ── governed metrics: the semantic layer tools ────────────────────────────
+
+METRICS_CSV = (
+    "name,type,label,description,tags\n"
+    "revenue,simple,Revenue,Paid order amounts,\n"
+    "orders,simple,Order count,,\n"
+)
+DIMENSIONS_CSV = (
+    "name,type,granularities,entity_path,description\n"
+    "metric_time,time,DAY WEEK MONTH,,\n"
+    "customer__country,categorical,,customer,\n"
+)
+REFUSAL = (
+    "The query was refused: Unknown group-by. Call list_metrics for the metric "
+    "names and get_dimensions for what those metrics can be grouped and filtered "
+    "by, then ask again."
+)
+
+
+class FakeSemanticLayer:
+    """The tools of `semantic_tools("plain", "sales")`, answering as the real ones do: CSV, or a sentence."""
+
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+        self.listing = METRICS_CSV
+        self.query_answer: str | None = None
+
+    def tools(self) -> dict:
+        return {
+            name: getattr(self, name)
+            for name in (
+                "list_metrics",
+                "get_dimensions",
+                "query_metrics",
+                "get_metrics_compiled_sql",
+            )
+        }
+
+    def list_metrics(self):
+        self.calls.append(("list_metrics", {}))
+        return self.listing
+
+    def get_dimensions(self, metrics):
+        self.calls.append(("get_dimensions", {"metrics": metrics}))
+        return DIMENSIONS_CSV
+
+    def query_metrics(self, metrics, group_by=None, order_by=None):
+        self.calls.append(
+            (
+                "query_metrics",
+                {"metrics": metrics, "group_by": group_by, "order_by": order_by},
+            )
+        )
+        if self.query_answer is not None:
+            return self.query_answer
+        if group_by == ["customer__country"]:
+            return "customer__country,revenue\nSE,190.75\nUS,125.75\nDE,75.5\n"
+        if group_by == ["metric_time__month"]:
+            return (
+                "metric_time__month,revenue\n"
+                "2026-01-01 00:00:00,150.25\n"
+                "2026-02-01 00:00:00,186.0\n"
+            )
+        return "revenue\n392.0\n"
+
+    def get_metrics_compiled_sql(self, metrics, group_by=None):
+        self.calls.append(
+            ("get_metrics_compiled_sql", {"metrics": metrics, "group_by": group_by})
+        )
+        return "SELECT SUM(amount) AS revenue FROM orders"
+
+    def called(self, name: str) -> list[dict]:
+        return [arguments for called, arguments in self.calls if called == name]
+
+
+@pytest.fixture
+def semantic_layer(example, monkeypatch):
+    fake = FakeSemanticLayer()
+    monkeypatch.setattr(example, "SEMANTIC_PROJECT", "sales")
+    monkeypatch.setattr(example, "METRIC_TOOLS", fake.tools())
+    return fake
+
+
+def ask(client, text: str, *parts: dict) -> dict:
+    response = client.post("/v1/chat", json=message(text, *parts))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_without_a_semantic_project_a_metric_question_gets_the_help(client, example):
+    assert example.METRIC_TOOLS == {}
+    body = message("revenue by country", subject="no-metrics@example.com")
+    response = client.post("/v1/chat", json=body)
+    assert response.status_code == 200, response.text
+
+    text = parts_by_type(response.json())["text"][0]["text"]
+    assert "Attach a CSV" in text
+    assert "semantic project" not in text
+
+
+def test_a_metric_by_a_dimension_is_queried_and_charted(client, semantic_layer):
+    parts = parts_by_type(ask(client, "revenue by country"))
+
+    assert semantic_layer.called("query_metrics") == [
+        {
+            "metrics": ["revenue"],
+            "group_by": ["customer__country"],
+            "order_by": ["-revenue"],
+        }
+    ]
+    text = parts["text"][0]["text"]
+    assert text.startswith(
+        "revenue by customer__country, from the sales semantic project: 3 groups."
+    )
+    assert "Highest: SE (190.75)" in text
+    assert "Lowest: DE (75.5)" in text
+    assert base64.b64decode(parts["image"][0]["data"])[:8] == b"\x89PNG\r\n\x1a\n"
+    file = parts["file"][0]
+    assert file["name"] == "revenue_by_customer_country.csv"
+    assert decoded_csv(file) == [
+        ["customer__country", "revenue"],
+        ["SE", "190.75"],
+        ["US", "125.75"],
+        ["DE", "75.5"],
+    ]
+
+
+def test_a_metric_is_found_by_its_label_and_grouped_by_a_period(client, semantic_layer):
+    parts = parts_by_type(ask(client, "Revenue per month"))
+
+    assert semantic_layer.called("query_metrics")[0] == {
+        "metrics": ["revenue"],
+        "group_by": ["metric_time__month"],
+        "order_by": ["metric_time__month"],
+    }
+    text = parts["text"][0]["text"]
+    assert "| 2026-01-01 | 150.25 |" in text
+    assert "| 2026-02-01 | 186 |" in text
+
+
+def test_a_metric_alone_is_its_total(client, semantic_layer):
+    parts = parts_by_type(ask(client, "what is the revenue?"))
+
+    assert semantic_layer.called("query_metrics")[0]["group_by"] is None
+    assert parts["text"][0]["text"] == "revenue, from the sales semantic project: 392."
+    assert "image" not in parts
+
+
+def test_the_metrics_are_listed(client, semantic_layer):
+    parts = parts_by_type(ask(client, "what metrics are there?"))
+
+    text = parts["text"][0]["text"]
+    assert text.startswith("The sales semantic project serves 2 metrics:")
+    assert "| revenue | Revenue | Paid order amounts |" in text
+    assert parts["file"][0]["name"] == "metrics.csv"
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_how_a_metric_is_computed_is_its_compiled_sql(client, semantic_layer):
+    text = parts_by_type(ask(client, "how is revenue by country computed?"))["text"][0][
+        "text"
+    ]
+
+    assert semantic_layer.called("get_metrics_compiled_sql") == [
+        {"metrics": ["revenue"], "group_by": ["customer__country"]}
+    ]
+    assert "SELECT SUM(amount) AS revenue FROM orders" in text
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_refused_query_is_said_as_the_tool_said_it(client, semantic_layer):
+    semantic_layer.query_answer = REFUSAL
+
+    parts = parts_by_type(ask(client, "revenue by country"))
+
+    assert parts["text"][0]["text"] == REFUSAL
+    assert "image" not in parts
+
+
+def test_an_attached_table_is_analysed_as_a_table_not_as_a_metric(
+    client, semantic_layer
+):
+    text = parts_by_type(ask(client, "total revenue by region", csv_file(SALES)))[
+        "text"
+    ][0]["text"]
+
+    assert text.startswith("Sum of revenue by region, from 5 rows of sales.csv")
+    assert semantic_layer.calls == []
+
+
+def test_a_question_that_names_no_metric_falls_through_to_the_help(
+    client, semantic_layer
+):
+    semantic_layer.listing = "This semantic project has no valid build yet."
+    body = message("hello there", subject="nobody-with-a-table@example.com")
+    response = client.post("/v1/chat", json=body)
+    assert response.status_code == 200, response.text
+
+    text = parts_by_type(response.json())["text"][0]["text"]
+    assert "Attach a CSV" in text
+    assert "sales semantic project" in text

@@ -115,6 +115,33 @@ rules would not pick up.
 The transcript itself records that a file arrived, never its bytes: the panel inlines
 a CSV into the message, and the fold above is what keeps it out of the summary.
 
+## Governed metrics from the semantic layer
+
+Set `DATA_ANALYST_SEMANTIC_PROJECT` to the name of a semantic project and the analyst also answers from its metrics, with the semantic layer tools of the agent SDK:
+
+```python
+from hopsworks_agents.protocol import semantic_tools
+
+METRIC_TOOLS = {tool.__name__: tool for tool in semantic_tools("plain", SEMANTIC_PROJECT)}
+```
+
+| Ask | Tool called | Reply |
+|---|---|---|
+| "what metrics are there" | `list_metrics` | the metrics, and a CSV of them |
+| "revenue by country" | `get_dimensions`, `query_metrics` | summary, bar chart, CSV |
+| "revenue by month" | `get_dimensions`, `query_metrics` on `metric_time__month` | summary, line chart, CSV |
+| "what is the revenue" | `query_metrics` | the total |
+| "how is revenue by country computed" | `get_metrics_compiled_sql` | the SQL |
+
+- A metric is found by its name or its label, and a dimension by the part after its entity: `customer__country` is "country".
+- The definitions hold the joins and the aggregations, so the agent writes no SQL.
+- The rules that pick the metric and the group-by stand in for a model. A model-backed agent registers the same tools in its tool list, `semantic_tools("langgraph", SEMANTIC_PROJECT)`, and does the picking itself.
+- The tools never raise: a refused query, or a semantic project with no valid build, comes back as a sentence, which the analyst passes on.
+- A table attached to the message is still analysed as a table.
+- Queries run as the user who started the deployment, whoever is in the conversation: everyone who can reach the agent sees what that user can read.
+
+Set the variable as a global user environment variable, as the other examples set their keys, so the deployment inherits it. Without it the analyst behaves as before and calls no tool. It needs an agent image whose SDK has `semantic_tools`; on an older one the variable is ignored.
+
 ## Deploy
 
 ```python
