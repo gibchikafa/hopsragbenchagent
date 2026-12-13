@@ -1036,7 +1036,7 @@ def test_integers_past_what_a_float_holds_rank_and_read_exactly(client, semantic
     assert "Highest: 2026-02-01 (9007199254740993)" in head
     assert "Lowest: 2026-01-01 (9007199254740992)" in head
     assert "1 group has no value." in head
-    assert ["2026-02-01", "9007199254740993"] in decoded_csv(parts["file"][0])
+    assert ["2026-02-01 00:00:00", "9007199254740993"] in decoded_csv(parts["file"][0])
 
 
 def test_a_capped_time_series_qualifies_both_extremes(client, semantic_layer):
@@ -1328,3 +1328,112 @@ def test_a_typed_group_by_that_names_no_dimension_resolves_to_none(
 
     assert text.startswith("I cannot break revenue down by customer country.")
     assert semantic_layer.called("query_metrics") == []
+
+
+TWO_NET_REVENUES = [
+    "adjusted_revenue_usd,simple,Net Revenue,,",
+    "net_revenue,simple,Net revenue in local currency,,",
+]
+
+
+@pytest.mark.parametrize("rows", [TWO_NET_REVENUES, TWO_NET_REVENUES[::-1]])
+def test_a_metric_typed_by_its_name_is_not_the_one_labelled_so(
+    client, semantic_layer, rows
+):
+    semantic_layer.listing = (
+        "name,type,label,description,tags\n" + "\n".join(rows) + "\n"
+    )
+    semantic_layer.query_answer = "net_revenue\n100\n"
+
+    ask(client, "what is net_revenue?")
+
+    assert [call["metrics"] for call in semantic_layer.called("query_metrics")] == [
+        ["net_revenue"]
+    ]
+
+
+def test_a_metric_typed_by_a_name_past_the_cut_is_not_the_one_labelled_so(
+    client, semantic_layer
+):
+    semantic_layer.listing = (
+        "name,type,label,description,tags\n" + TWO_NET_REVENUES[0] + "\n\n" + CUT + "\n"
+    )
+
+    text = parts_by_type(ask(client, "what is net_revenue?"))["text"][0]["text"]
+
+    assert text.startswith("net_revenue is not among the first 1 metrics")
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_typed_time_dimension_takes_the_grain_beside_it(client, semantic_layer):
+    semantic_layer.dimensions = HOURLY_DIMENSIONS
+    semantic_layer.query_answer = "order__order_ts__week,revenue\n2026-01-05,10\n"
+
+    ask(client, "revenue by order__order_ts per week")
+
+    assert semantic_layer.called("query_metrics")[0]["group_by"] == [
+        "order__order_ts__week"
+    ]
+
+
+def test_words_beside_a_whole_typed_group_by_are_not_dropped(client, semantic_layer):
+    semantic_layer.dimensions = HOURLY_DIMENSIONS
+
+    text = parts_by_type(ask(client, "revenue by order__order_ts__hour per week"))[
+        "text"
+    ][0]["text"]
+
+    assert text.startswith('I cannot tell what "week" adds to order__order_ts__hour.')
+    assert semantic_layer.called("query_metrics") == []
+
+
+@pytest.mark.parametrize(
+    "asked",
+    ["customer__country and order__order_ts", "customer country and order order ts"],
+)
+def test_two_dimensions_are_asked_back_not_answered_with_the_first(
+    client, semantic_layer, asked
+):
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "customer__country,categorical,,customer,\n"
+        "order__order_ts,time,day week,order,\n"
+    )
+
+    text = parts_by_type(ask(client, f"revenue by {asked}"))["text"][0]["text"]
+
+    assert text.startswith("I can break a metric down by one dimension at a time")
+    assert "customer__country" in text and "order__order_ts" in text
+    assert semantic_layer.called("query_metrics") == []
+
+
+HOURLY_METRIC_TIME = "name,type,granularities,entity_path,description\nmetric_time,time,hour day week,,\n"
+
+
+def test_two_hours_of_one_day_stay_two_hours(client, semantic_layer):
+    semantic_layer.dimensions = HOURLY_METRIC_TIME
+    semantic_layer.query_answer = (
+        "metric_time__hour,revenue\n2026-01-05 09:00:00,15\n2026-01-05 10:00:00,37\n"
+    )
+
+    parts = parts_by_type(ask(client, "revenue by metric_time__hour"))
+    text = parts["text"][0]["text"]
+
+    assert "Highest: 2026-01-05 10:00 (37)" in text
+    assert "Lowest: 2026-01-05 09:00 (15)" in text
+    assert "| 2026-01-05 09:00 | 15 |" in text
+    exported = base64.b64decode(parts["file"][0]["data"]).decode()
+    assert exported.splitlines() == [
+        "metric_time__hour,revenue",
+        "2026-01-05 09:00:00,15",
+        "2026-01-05 10:00:00,37",
+    ]
+
+
+def test_an_hourly_period_at_midnight_keeps_its_hour(client, semantic_layer):
+    semantic_layer.dimensions = HOURLY_METRIC_TIME
+    semantic_layer.query_answer = "metric_time__hour,revenue\n2026-01-05 00:00:00,15\n"
+
+    text = parts_by_type(ask(client, "revenue by metric_time__hour"))["text"][0]["text"]
+
+    assert "| 2026-01-05 00:00 | 15 |" in text

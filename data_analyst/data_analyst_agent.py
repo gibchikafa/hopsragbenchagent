@@ -810,21 +810,26 @@ def _named(
     """The names the question mentions, by name or label, each with where: (name, start, end).
 
     The longest mention wins where two overlap: "revenue per order" names the
-    metric `revenue_per_order`, not `revenue` followed by a group-by.
+    metric `revenue_per_order`, not `revenue` followed by a group-by. Of two
+    that cover the same words, a name wins over another's label, wherever
+    each is in the list: `net_revenue` is the metric of that name, not the
+    one labelled "Net Revenue".
     """
     text = _normalise(question)
-    mentions: list[tuple[int, int, str]] = []
+    mentions: list[tuple[int, int, bool, str]] = []
     for name, label in zip(names, labels, strict=False):
-        for spelling in (name, label):
+        for by_label, spelling in ((False, name), (True, label)):
             wanted = _normalise(spelling or "")
             if not wanted.strip():
                 continue
             start = text.find(wanted)
             if start >= 0:
                 # the padding spaces are the word boundaries, not part of the mention
-                mentions.append((start + 1, start + len(wanted) - 1, name))
+                mentions.append((start + 1, start + len(wanted) - 1, by_label, name))
     kept: list[tuple[str, int, int]] = []
-    for start, end, name in sorted(mentions, key=lambda m: (m[0], m[0] - m[1])):
+    for start, end, _, name in sorted(
+        mentions, key=lambda m: (m[0], m[0] - m[1], m[2])
+    ):
         if any(
             start < other_end and other_start < end
             for _, other_start, other_end in kept
@@ -911,6 +916,15 @@ def _refused_grain(name: str, grain: str, grains: list[str]) -> _GroupBy:
     )
 
 
+def _beside(phrase: str, tail: str) -> list[str]:
+    """The words of the breakdown beside a name as it was spelled, filler aside."""
+    return [
+        word
+        for word in tail.replace(phrase, " ", 1).split()
+        if word not in _BREAKDOWN_FILLER
+    ]
+
+
 def _with_grain(
     name: str, phrase: str, tail: str, dimensions: pd.DataFrame
 ) -> _GroupBy | None:
@@ -923,11 +937,7 @@ def _with_grain(
     a bucket per month, and is refused rather than turned into one. None
     when the words add nothing.
     """
-    rest = [
-        word
-        for word in tail.replace(phrase, " ", 1).split()
-        if word not in _BREAKDOWN_FILLER
-    ]
+    rest = _beside(phrase, tail)
     if not rest:
         return None
     row = dimensions[dimensions["name"] == name].iloc[0]
@@ -947,32 +957,61 @@ def _with_grain(
     )
 
 
+def _one_at_a_time(names: list[str]) -> _GroupBy:
+    return _GroupBy(
+        refusal=(
+            "I can break a metric down by one dimension at a time, and the "
+            f"question names {len(names)}: {', '.join(names)}. Ask for one of them."
+        )
+    )
+
+
 def _typed_group_by(
-    identifiers: list[str], dimensions: pd.DataFrame
+    identifiers: list[str], tail: str, dimensions: pd.DataFrame
 ) -> _GroupBy | None:
-    """The group-by typed as an identifier, passed on as typed. None when none was typed.
+    """The group-by typed as an identifier, with what the words beside it add. None when none was typed.
 
     `order__order_ts__hour` and `order__order_ts__extract_month` are whole
     group-bys already: nothing is read into them and nothing is dropped, and
-    the semantic layer says what it does not accept. One that names no
-    dimension of the list resolves to nothing, and never to a dimension
-    whose name its words happen to end with.
+    the semantic layer says what it does not accept. A dimension typed bare
+    takes the grain the other words ask for, "order__order_ts per week".
+    Two typed are not answered with the first. One that names no dimension
+    of the list resolves to nothing, and never to a dimension whose name its
+    words happen to end with.
     """
-    typed = [token for token in identifiers if "__" in token]
+    typed = list(dict.fromkeys(token for token in identifiers if "__" in token))
     if not typed:
         return None
+    # the longest dimension a token starts with is the one it names
     names = sorted(dimensions["name"], key=len, reverse=True)
+    by_token = {}
     for token in typed:
         for name in names:
-            if token == name:
-                return _GroupBy(group=token, whole_name=True)
-            if token.startswith(name + "__"):
-                suffix = token[len(name) + 2 :]
-                grains = _advertised_grains(name, dimensions)
-                if suffix in GRAINS and grains and suffix not in grains:
-                    return _refused_grain(name, suffix, grains)
-                return _GroupBy(group=token, whole_name=True)
-    return _GroupBy()
+            if token == name or token.startswith(name + "__"):
+                by_token[token] = name
+                break
+    if not by_token:
+        return _GroupBy()
+    if len(typed) > 1:
+        return _one_at_a_time(typed)
+    token, name = next(iter(by_token.items()))
+    if token == name:
+        return _with_grain(name, _normalise(token), tail, dimensions) or _GroupBy(
+            group=token, whole_name=True
+        )
+    suffix = token[len(name) + 2 :]
+    grains = _advertised_grains(name, dimensions)
+    if suffix in GRAINS and grains and suffix not in grains:
+        return _refused_grain(name, suffix, grains)
+    rest = _beside(_normalise(token), tail)
+    if rest:
+        return _GroupBy(
+            refusal=(
+                f'I cannot tell what "{" ".join(rest)}" adds to {token}. Ask '
+                "with the group-by spelled out and nothing after it."
+            )
+        )
+    return _GroupBy(group=token, whole_name=True)
 
 
 def _metric_group_by(
@@ -991,10 +1030,10 @@ def _metric_group_by(
     nothing else: "by year" is the calendar year, "by customer fiscal year"
     is not, and a dimension itself called `year` is asked back.
     """
-    typed = _typed_group_by(list(identifiers), dimensions)
+    tail = f" {asked} "
+    typed = _typed_group_by(list(identifiers), tail, dimensions)
     if typed is not None:
         return typed
-    tail = f" {asked} "
     names = [name for name in dimensions["name"] if name != "metric_time"]
     period = None
     if "metric_time" in list(dimensions["name"]):
@@ -1002,6 +1041,9 @@ def _metric_group_by(
     whole = [name for name in names if _normalise(name) in tail]
     if whole:
         name = max(whole, key=len)
+        others = [other for other in whole if _normalise(other) not in _normalise(name)]
+        if others:
+            return _one_at_a_time([name, *others])
         return _with_grain(name, _normalise(name), tail, dimensions) or _GroupBy(
             group=name, whole_name=True
         )
@@ -1057,34 +1099,52 @@ def _named_alone(question: str, mention: tuple[str, int, int]) -> bool:
     return (not before or before[-1] in _FILLER) and (not after or after[0] in _FILLER)
 
 
-def _typed_over(question: str, mention: tuple[str, int, int]) -> str | None:
-    """The identifier typed in the question that a metric's mention is only a part of.
+def _typed_over(
+    question: str, mention: tuple[str, int, int]
+) -> tuple[str, bool] | None:
+    """The identifier typed in the question that a mention stands in for, not being its name.
 
-    `total_revenue` typed out is that metric and no other: the `revenue`
-    inside it is not what was asked for, whether or not the list has a
-    `total_revenue`.
+    `total_revenue` typed out is that metric and no other: not the `revenue`
+    inside it, and not a metric of another name whose label reads "Total
+    Revenue". With the identifier, whether the mention covers all of it,
+    which a label can and a part of it cannot.
     """
     text = _normalise(question)
-    _, start, end = mention
+    name, start, end = mention
     for token in _identifiers(question):
-        if "__" in token:
+        if "__" in token or token == name.lower():
             continue
         spelled = _normalise(token)
         at = text.find(spelled)
         if at < 0:
             continue
         token_start, token_end = at + 1, at + len(spelled) - 1
-        if (
-            token_start <= start
-            and end <= token_end
-            and (start, end)
-            != (
-                token_start,
-                token_end,
-            )
-        ):
-            return token
+        if token_start <= start and end <= token_end:
+            return token, (start, end) == (token_start, token_end)
     return None
+
+
+#: Grains finer than a day: their periods are told apart by the time of day.
+_WITHIN_A_DAY = frozenset(GRAINS[: GRAINS.index("day")])
+
+
+def _period_labels(keys: pd.Series, group: str) -> pd.Series:
+    """How the periods of a time group-by read: as dates, or with the time of day when it tells them apart.
+
+    A daily or coarser period reads as its date, not as a timestamp at
+    midnight. An hourly one keeps the hour: two hours of one day are not the
+    same period.
+    """
+    keys = keys.astype(str)
+    within_a_day = group.rsplit("__", 1)[-1] in _WITHIN_A_DAY
+    midnight = keys.str.fullmatch(r"\d{4}-\d{2}-\d{2}(?:[ T]00:00(?::00(?:\.0+)?)?)?")
+    if not within_a_day and midnight.all():
+        return keys.str[:10]
+    # whole minutes without their seconds, whole seconds without their fraction
+    labels = keys.str.replace(r"\.0+$", "", regex=True).str.replace("T", " ", n=1)
+    if labels.str.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:00").all():
+        return labels.str[:16]
+    return labels
 
 
 def _measure(value: str) -> Decimal | None:
@@ -1170,12 +1230,15 @@ async def _from_metrics(ctx, question: str):
     # An identifier typed out is not matched by a part of it.
     typed = _typed_over(question, mentions[0])
     if typed and _cut_note(catalog_notes):
+        # also when a label reads the same: the name may be past the cut
         return (
-            f"{typed} is not among the first {len(metrics)} metrics of the "
+            f"{typed[0]} is not among the first {len(metrics)} metrics of the "
             f"{SEMANTIC_PROJECT} semantic project. The list was cut, so it may be "
             f"one that was left out.{catalog_caveats}"
         ), []
-    mentions = [m for m in mentions if not _typed_over(question, m)]
+    # With the whole list, an identifier that is no metric's name may be a
+    # label typed with underscores; a part of it is never a metric.
+    mentions = [m for m in mentions if (_typed_over(question, m) or ("", True))[1]]
     if not mentions:
         return None
     # one metric per answer: a chart of one number against one dimension
@@ -1303,9 +1366,11 @@ async def _from_metrics(ctx, question: str):
             return f"{metric}, from {source}, has no value.{caveats}", []
         text = f"{metric}, from {source}: {_fmt(measured[metric].iloc[0])}.{caveats}"
         return text, [_csv_part(result, f"{metric}.csv")]
+    # The CSV keeps the group keys as the tool gave them; the text and the
+    # chart show a period by its label.
+    exported = result
     if time_axis:
-        # a period reads as its date, not as a timestamp at midnight
-        result = result.assign(**{group: result[group].astype(str).str[:10]})
+        result = result.assign(**{group: _period_labels(result[group], group)})
         measured = result.dropna(subset=[metric])
     # The semantic layer's own limit is reached by a result that exactly
     # fills it too, so the tool's note about it proves nothing either way.
@@ -1374,7 +1439,7 @@ async def _from_metrics(ctx, question: str):
     stem = re.sub(r"[^A-Za-z0-9]+", "_", title).strip("_").lower()
     if measured.empty:
         # nothing to draw
-        return "\n".join(lines) + caveats, [_csv_part(result, f"{stem}.csv")]
+        return "\n".join(lines) + caveats, [_csv_part(exported, f"{stem}.csv")]
     await ctx.emit_event(
         "render_chart", status="running", message=title, event_id="chart"
     )
@@ -1389,7 +1454,7 @@ async def _from_metrics(ctx, question: str):
         ImageContent(
             media_type="image/png", data=base64.b64encode(png).decode("ascii")
         ),
-        _csv_part(result, f"{stem}.csv"),
+        _csv_part(exported, f"{stem}.csv"),
     ]
 
 
