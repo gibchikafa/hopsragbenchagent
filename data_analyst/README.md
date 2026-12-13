@@ -134,10 +134,12 @@ METRIC_TOOLS = {tool.__name__: tool for tool in semantic_tools("plain", SEMANTIC
 | "how is revenue by country computed" | `get_metrics_compiled_sql` | the SQL |
 
 - A metric is found by its name or its label, the longest one the question spells: "revenue per order" is `revenue_per_order`, not `revenue`.
-- A dimension is found by its whole name first: "customer country" is `customer__country`. The part after the entity is enough only when one dimension ends with it; "country", with a customer's and a supplier's to choose from, is asked back.
+- A dimension is found by its whole name first: "customer country" is `customer__country`, and "customer fiscal year" is `customer__fiscal_year`, not the calendar year. The part after the entity is enough only when one dimension ends with it; "country", with a customer's and a supplier's to choose from, is asked back. A period of `metric_time` is meant only when no dimension is named.
 - A breakdown the metric does not have is said, with the ones it has; the total is never given in its place.
 - A query asks for one group more than the 1,000 it shows, and that extra row is what proves there are more: the summary then claims no count and no lowest. When only the semantic layer's own row limit was reached, it says there may be more.
-- Values are ranked as numbers, and a group with no value is counted but not ranked.
+- Group names stay the text they are, so `001` and `01` are two groups. Values are ranked and shown as exact numbers, not floats, and a group with no value is counted but not ranked.
+- A time series that may be partial gives its highest and lowest as those of the periods returned.
+- A metric or dimension list the tool cut is said to be the first entries of a longer one, and a breakdown missing from a cut list is not called unavailable.
 - What a tool says about its rows after them, such as an older build having answered, is split off with the SDK's `split_notes` and passed on as a caveat. An answer cut before its first row is said to be too large, not empty.
 
 Set the variable as a global user environment variable, as the other examples set their keys, so the deployment inherits it. Without it the analyst behaves as before and calls no tool. It needs an agent image whose SDK has `semantic_tools`; on an older one the variable is ignored.

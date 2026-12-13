@@ -959,3 +959,133 @@ def test_a_breakdown_two_dimensions_could_mean_is_asked_back(client, semantic_la
     assert "supplier country, customer country" in text
     assert text.endswith("Which one?")
     assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_dimension_named_for_a_period_is_not_the_calendar(client, semantic_layer):
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "metric_time,time,DAY WEEK MONTH YEAR,,\n"
+        "customer__fiscal_year,categorical,,customer,\n"
+    )
+    semantic_layer.query_answer = "customer__fiscal_year,revenue\nFY25,10\nFY26,20\n"
+
+    ask(client, "revenue by customer fiscal year")
+    ask(client, "revenue by fiscal year")
+
+    assert [call["group_by"] for call in semantic_layer.called("query_metrics")] == [
+        ["customer__fiscal_year"],
+        ["customer__fiscal_year"],
+    ]
+
+
+def test_a_bare_period_is_the_calendar(client, semantic_layer):
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "metric_time,time,DAY WEEK MONTH YEAR,,\n"
+        "customer__fiscal_year,categorical,,customer,\n"
+    )
+    semantic_layer.query_answer = "metric_time__year,revenue\n2026-01-01 00:00:00,30\n"
+
+    ask(client, "revenue by year")
+
+    assert semantic_layer.called("query_metrics")[0]["group_by"] == [
+        "metric_time__year"
+    ]
+
+
+def test_a_dimension_called_year_and_the_calendar_year_are_asked_back(
+    client, semantic_layer
+):
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "metric_time,time,DAY WEEK MONTH YEAR,,\n"
+        "order__year,categorical,,order,\n"
+    )
+
+    text = parts_by_type(ask(client, "revenue by year"))["text"][0]["text"]
+
+    assert "order year, metric time year" in text and text.endswith("Which one?")
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_group_identifiers_stay_the_text_they_are(client, semantic_layer):
+    semantic_layer.query_answer = "customer__country,revenue\n001,100\n01,9\n"
+
+    parts = parts_by_type(ask(client, "revenue by country"))
+
+    head = parts["text"][0]["text"].split("\n")[0]
+    assert "Highest: 001 (100)" in head and "Lowest: 01 (9)" in head
+    assert decoded_csv(parts["file"][0]) == [
+        ["customer__country", "revenue"],
+        ["001", "100"],
+        ["01", "9"],
+    ]
+
+
+def test_integers_past_what_a_float_holds_rank_and_read_exactly(client, semantic_layer):
+    semantic_layer.query_answer = (
+        "metric_time__month,revenue\n"
+        "2026-01-01 00:00:00,9007199254740992\n"
+        "2026-02-01 00:00:00,9007199254740993\n"
+        "2026-03-01 00:00:00,\n"
+    )
+
+    parts = parts_by_type(ask(client, "revenue by month"))
+
+    head = parts["text"][0]["text"].split("\n")[0]
+    assert "Highest: 2026-02-01 (9007199254740993)" in head
+    assert "Lowest: 2026-01-01 (9007199254740992)" in head
+    assert "1 group has no value." in head
+    assert ["2026-02-01", "9007199254740993"] in decoded_csv(parts["file"][0])
+
+
+def test_a_capped_time_series_qualifies_both_extremes(client, semantic_layer):
+    semantic_layer.query_answer = (
+        "metric_time__month,revenue\n"
+        "2026-01-01 00:00:00,150.25\n"
+        "2026-02-01 00:00:00,186.0\n\n" + AT_LIMIT + "\n"
+    )
+
+    text = parts_by_type(ask(client, "revenue by month"))["text"][0]["text"]
+
+    head = text.split("\n")[0]
+    assert "2 periods returned, and there may be more." in head
+    assert (
+        "Among these, highest: 2026-02-01 (186); lowest: 2026-01-01 (150.25)." in head
+    )
+    assert "Highest:" not in head
+
+
+CUT = (
+    "Note: the answer was cut at 50000 characters, so rows are missing. "
+    "Ask for fewer rows with a limit, filters or fewer group-bys."
+)
+
+
+def test_a_metric_list_that_was_cut_is_not_presented_as_the_catalog(
+    client, semantic_layer
+):
+    semantic_layer.listing = (
+        "name,type,label,description,tags\nrevenue,simple,Revenue,,\n\n" + CUT + "\n"
+    )
+
+    text = parts_by_type(ask(client, "which metrics are there?"))["text"][0]["text"]
+
+    assert text.startswith(
+        "The first 1 metric of the sales semantic project; the list was cut"
+    )
+    assert "serves 1 metric" not in text
+    assert text.endswith(CUT)
+
+
+def test_a_breakdown_missing_from_a_cut_dimension_list_is_not_called_unavailable(
+    client, semantic_layer
+):
+    semantic_layer.dimensions = DIMENSIONS_CSV + "\n" + CUT + "\n"
+
+    text = parts_by_type(ask(client, "revenue by department"))["text"][0]["text"]
+
+    assert text.startswith("I could not find department among the first 2 dimensions")
+    assert "I cannot break" not in text
+    assert CUT in text
+    assert semantic_layer.called("query_metrics") == []

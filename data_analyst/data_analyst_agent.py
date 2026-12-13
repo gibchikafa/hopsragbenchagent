@@ -81,6 +81,7 @@ import io
 import json
 import os
 import re
+from decimal import Decimal, InvalidOperation
 
 import matplotlib
 
@@ -793,7 +794,9 @@ def _tool_rows(text: str, *columns: str) -> pd.DataFrame | None:
     """
     rows, _ = _tool_notes(text)
     try:
-        frame = pd.read_csv(io.StringIO(rows), keep_default_na=False)
+        # Every cell as the text it is: "001" and "01" are two groups, and a
+        # number is made of the metric's column alone, see _measure.
+        frame = pd.read_csv(io.StringIO(rows), keep_default_na=False, dtype=str)
     except Exception:  # noqa: BLE001 -- a sentence is not CSV
         return None
     if not set(columns) <= set(frame.columns):
@@ -854,27 +857,55 @@ def _breakdown_asked(question: str, mention: tuple[str, int, int]) -> str | None
 def _metric_group_by(
     asked: str, dimensions: pd.DataFrame
 ) -> tuple[str | None, list[str]]:
-    """The group-by the words name, or the dimensions they could mean when they name more than one.
+    """The group-by the words name, or the ones they could mean when they name more than one.
 
-    A period of `metric_time` first. Then a dimension by its whole name:
-    "customer country" is `customer__country`, whichever dimension comes first
-    in the list. Only then by the part after the entity, and only when one
-    dimension ends with it: "country" alone, with a customer's and a
-    supplier's to choose from, is a question back to the person.
+    A dimension by its whole name first: "customer fiscal year" is
+    `customer__fiscal_year`, whichever dimension comes first in the list and
+    whatever period its name ends with. Then by the part after the entity,
+    the longest one the words spell, when one dimension ends with it:
+    "country" alone, with a customer's and a supplier's to choose from, is a
+    question back to the person. A period of `metric_time` only when no
+    dimension is named: "by year" is the calendar year, unless a dimension is
+    itself called `year`, and then that is asked back too.
     """
     tail = f" {asked} "
     names = [name for name in dimensions["name"] if name != "metric_time"]
+    period = None
     if "metric_time" in list(dimensions["name"]):
-        for period in PERIODS:
-            if f" {period} " in tail:
-                return f"metric_time__{period}", []
+        period = next((p for p in PERIODS if f" {p} " in tail), None)
     whole = [name for name in names if _normalise(name) in tail]
     if whole:
         return max(whole, key=len), []
     by_last = [name for name in names if _normalise(name.split("__")[-1]) in tail]
-    if len(by_last) == 1:
-        return by_last[0], []
-    return None, by_last
+    if by_last:
+        longest = max(len(name.split("__")[-1]) for name in by_last)
+        by_last = [name for name in by_last if len(name.split("__")[-1]) == longest]
+        if period and by_last[0].split("__")[-1] == period:
+            return None, [*by_last, f"metric_time__{period}"]
+        if len(by_last) == 1:
+            return by_last[0], []
+        return None, by_last
+    if period:
+        return f"metric_time__{period}", []
+    return None, []
+
+
+def _measure(value: str) -> Decimal | None:
+    """A metric's cell as the exact number it spells, or None for a cell with no value.
+
+    Not a float: an integer past 2**53 loses its last digits as one, and two
+    months a unit apart then rank as equal.
+    """
+    try:
+        number = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def _cut_note(notes: list[str]) -> bool:
+    """Whether a tool said its answer was cut for its size, so entries are missing for certain."""
+    return any("was cut" in note for note in notes)
 
 
 def _spoken(dimension: str) -> str:
@@ -907,12 +938,18 @@ async def _from_metrics(ctx, question: str):
         if any(w in lowered for w in LIST_METRICS_WORDS) or "metric" in lowered:
             return listing, []
         return None
+    _, catalog_notes = _tool_notes(listing)
+    catalog_caveats = "".join(f"\n\nNote: {note}" for note in catalog_notes)
     if lowered.strip(" ?.") == "metrics" or any(
         w in lowered for w in LIST_METRICS_WORDS
     ):
+        # A list the tool cut is not the catalog: it is said how many came back.
+        count = f"{len(metrics)} metric{'' if len(metrics) == 1 else 's'}"
         lines = [
-            f"The {SEMANTIC_PROJECT} semantic project serves {len(metrics)} "
-            f"metric{'' if len(metrics) == 1 else 's'}:",
+            f"The first {count} of the {SEMANTIC_PROJECT} semantic project; the "
+            "list was cut, so it serves more:"
+            if _cut_note(catalog_notes)
+            else f"The {SEMANTIC_PROJECT} semantic project serves {count}:",
             "",
             "| metric | label | description |",
             "| --- | --- | --- |",
@@ -921,10 +958,17 @@ async def _from_metrics(ctx, question: str):
             f"| {row['name']} | {row['label']} | {row.get('description', '')} |"
             for _, row in metrics.iterrows()
         ]
-        return "\n".join(lines), [_csv_part(metrics, "metrics.csv")]
+        return "\n".join(lines) + catalog_caveats, [_csv_part(metrics, "metrics.csv")]
 
     mentions = _named(question, list(metrics["name"]), list(metrics["label"]))
     if not mentions:
+        if _cut_note(catalog_notes) and "metric" in lowered:
+            # the metric asked for may be one the cut left out
+            return (
+                f"None of the first {len(metrics)} metrics of the {SEMANTIC_PROJECT} "
+                "semantic project is named in the question, and the list was cut, "
+                f"so it may be one that was left out.{catalog_caveats}"
+            ), []
         return None
     # one metric per answer: a chart of one number against one dimension
     metric = mentions[0][0]
@@ -944,6 +988,15 @@ async def _from_metrics(ctx, question: str):
                 f"{', '.join(_spoken(c) for c in candidates)}. Which one?"
             ), []
         if group is None:
+            _, dimension_notes = _tool_notes(discovered)
+            if _cut_note(dimension_notes):
+                # not "it cannot": the dimension may be one the cut left out
+                return (
+                    f"I could not find {asked} among the first {len(dimensions)} "
+                    f"dimensions of {metric}: {_breakdowns(dimensions)}. The list "
+                    "was cut, so it may be one that was left out."
+                    + "".join(f"\n\nNote: {note}" for note in dimension_notes)
+                ), []
             return (
                 f"I cannot break {metric} down by {asked}. It can be broken down "
                 f"by: {_breakdowns(dimensions)}."
@@ -979,7 +1032,7 @@ async def _from_metrics(ctx, question: str):
     # What the tool said about its rows goes to the person as it was said.
     caveats = "".join(f"\n\nNote: {note}" for note in notes)
     # The answer was cut for its size: rows are missing for certain.
-    cut = any("was cut" in note for note in notes)
+    cut = _cut_note(notes)
     if result is None or result.empty:
         await ctx.emit_event(
             "query_metrics",
@@ -1004,9 +1057,9 @@ async def _from_metrics(ctx, question: str):
     )
     more = len(result) > METRIC_ROW_LIMIT
     result = result[wanted].head(METRIC_ROW_LIMIT)
-    # A group with no value is an empty cell, and one empty cell makes pandas
-    # read the column as text, where "9" sorts above "100".
-    result = result.assign(**{metric: pd.to_numeric(result[metric], errors="coerce")})
+    # The metric's column alone becomes numbers, exact ones; a group with no
+    # value has none and is not ranked.
+    result = result.assign(**{metric: result[metric].map(_measure)})
     measured = result.dropna(subset=[metric])
     source = f"the {SEMANTIC_PROJECT} semantic project"
     if not group:
@@ -1052,7 +1105,16 @@ async def _from_metrics(ctx, question: str):
                 f"Highest: {highest[group]} ({_fmt(highest[metric])}). "
                 f"Lowest: {lowest[group]} ({_fmt(lowest[metric])})."
             )
-            if maybe_more:
+            if maybe_more and time_axis:
+                # in time order a period that was left out can hold either extreme
+                head = (
+                    f"{metric} by {group}, from {source}: {len(result)} "
+                    f"period{'' if len(result) == 1 else 's'} returned, and there "
+                    f"may be more. Among these, highest: {highest[group]} "
+                    f"({_fmt(highest[metric])}); lowest: {lowest[group]} "
+                    f"({_fmt(lowest[metric])})."
+                )
+            elif maybe_more:
                 head += (
                     " There may be more groups than these, in which case the "
                     "count and the lowest are of these only."
@@ -1080,7 +1142,12 @@ async def _from_metrics(ctx, question: str):
     await ctx.emit_event(
         "render_chart", status="running", message=title, event_id="chart"
     )
-    png = _chart_png(measured, title, time_axis=time_axis)
+    # a chart is drawn in floats; the text and the CSV keep the exact numbers
+    png = _chart_png(
+        measured.assign(**{metric: measured[metric].astype(float)}),
+        title,
+        time_axis=time_axis,
+    )
     await ctx.emit_event("render_chart", status="done", message=title, event_id="chart")
     return "\n".join(lines) + caveats, [
         ImageContent(
@@ -1091,6 +1158,11 @@ async def _from_metrics(ctx, question: str):
 
 
 def _fmt(number) -> str:
+    if isinstance(number, Decimal):
+        # exact: through a float, 9007199254740993 would read ...992
+        rounded = number.quantize(Decimal("0.01")) if number % 1 else number
+        text = format(rounded, "f")
+        return text.rstrip("0").rstrip(".") if "." in text else text
     try:
         return f"{float(number):.2f}".rstrip("0").rstrip(".")
     except (TypeError, ValueError):
