@@ -81,7 +81,7 @@ import io
 import json
 import os
 import re
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation, localcontext
 
 import matplotlib
 
@@ -1530,20 +1530,34 @@ async def _from_metrics(ctx, question: str):
 
 
 def _fmt(number) -> str:
-    if isinstance(number, Decimal):
-        # Exact: through a float, 9007199254740993 would read ...992. In a
-        # context of its own: the default one holds 28 digits, and a
-        # DECIMAL(38, 2) has more.
-        with localcontext() as context:
-            context.prec = 100
-            whole = number == number.to_integral_value()
-            rounded = number if whole else number.quantize(Decimal("0.01"))
-        text = format(rounded, "f")
-        return text.rstrip("0").rstrip(".") if "." in text else text
-    try:
-        return f"{float(number):.2f}".rstrip("0").rstrip(".")
-    except (TypeError, ValueError):
+    """A number as it is read: two decimals, or two significant figures below 1.
+
+    A rate of 0.003 is not 0: rounded to two decimals, a conversion rate of
+    0.3% would be reported as none at all.
+    """
+    if not isinstance(number, Decimal):
+        try:
+            # by its shortest spelling: 0.1 is 0.1, not 0.1000000000000000055
+            number = Decimal(repr(float(number)))
+        except (TypeError, ValueError, InvalidOperation):
+            return str(number)
+    if not number.is_finite():
         return str(number)
+    # Exact: through a float, 9007199254740993 would read ...992. In a
+    # context of its own: the default one holds 28 digits, and a
+    # DECIMAL(38, 2) has more.
+    with localcontext() as context:
+        context.prec = 100
+        if number == number.to_integral_value():
+            rounded = number
+        elif abs(number) < 1:
+            # adjusted() is the place of the first significant digit
+            place = Decimal(1).scaleb(number.adjusted() - 1)
+            rounded = number.quantize(place, rounding=ROUND_HALF_UP)
+        else:
+            rounded = number.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    text = format(rounded, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def _aggregate(

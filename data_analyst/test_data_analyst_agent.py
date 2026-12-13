@@ -1541,3 +1541,35 @@ def test_a_refused_compilation_is_not_shown_as_sql(client, semantic_layer):
     assert text.endswith(refusal)
     assert "```" not in text
     assert "is computed by this query" not in text
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        ("0.003", "0.003"),
+        ("-0.0043", "-0.0043"),
+        ("0.125", "0.13"),
+        ("0.00012345", "0.00012"),
+        ("0.5", "0.5"),
+        ("0.996", "1"),
+        ("12.345", "12.35"),
+        ("392.0", "392"),
+        ("0", "0"),
+    ],
+)
+def test_a_small_rate_is_not_rounded_to_nothing(client, semantic_layer, value, shown):
+    semantic_layer.query_answer = f"revenue\n{value}\n"
+
+    text = parts_by_type(ask(client, "what is revenue?"))["text"][0]["text"]
+
+    assert text.splitlines()[0].endswith(f": {shown}.")
+
+
+def test_small_rates_keep_their_digits_in_the_breakdown(client, semantic_layer):
+    semantic_layer.query_answer = "customer__country,revenue\nSE,0.0043\nDE,0.003\n"
+
+    text = parts_by_type(ask(client, "revenue by country"))["text"][0]["text"]
+
+    assert "Highest: SE (0.0043)" in text
+    assert "Lowest: DE (0.003)" in text
+    assert "| DE | 0.003 |" in text
