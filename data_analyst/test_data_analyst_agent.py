@@ -584,6 +584,7 @@ class FakeSemanticLayer:
         self.query_answer: str | None = None
         self.dimensions = DIMENSIONS_CSV
         self.limits: list[int | None] = []
+        self.sql_answer: str | None = None
 
     def tools(self) -> dict:
         return {
@@ -630,6 +631,8 @@ class FakeSemanticLayer:
         self.calls.append(
             ("get_metrics_compiled_sql", {"metrics": metrics, "group_by": group_by})
         )
+        if self.sql_answer is not None:
+            return self.sql_answer
         return "SELECT SUM(amount) AS revenue FROM orders"
 
     def called(self, name: str) -> list[dict]:
@@ -1437,3 +1440,104 @@ def test_an_hourly_period_at_midnight_keeps_its_hour(client, semantic_layer):
     text = parts_by_type(ask(client, "revenue by metric_time__hour"))["text"][0]["text"]
 
     assert "| 2026-01-05 00:00 | 15 |" in text
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "what is revenue for completed orders?",
+        "what is revenue where order__status = 'completed'?",
+        "revenue in 2025",
+        "revenue and orders",
+    ],
+)
+def test_a_condition_the_answer_would_not_apply_is_said_not_dropped(
+    client, semantic_layer, question
+):
+    text = parts_by_type(ask(client, question))["text"][0]["text"]
+
+    assert text.startswith("I can give revenue as a whole or broken down by one dim")
+    assert "would be a different number" in text
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_the_condition_is_quoted_back(client, semantic_layer):
+    text = parts_by_type(ask(client, "what is revenue for completed orders?"))["text"][
+        0
+    ]["text"]
+
+    assert '"for completed orders"' in text
+
+
+@pytest.mark.parametrize(
+    "question",
+    ["what is revenue?", "show me the total revenue", "revenue", "What's our revenue?"],
+)
+def test_a_metric_asked_for_plainly_is_still_answered(client, semantic_layer, question):
+    semantic_layer.query_answer = "revenue\n392\n"
+
+    text = parts_by_type(ask(client, question))["text"][0]["text"]
+
+    assert "392" in text
+    assert semantic_layer.called("query_metrics")[0]["metrics"] == ["revenue"]
+
+
+LONGER_LABEL = [
+    "net_revenue,simple,Net revenue in local currency,,",
+    "monthly_recognized_revenue,simple,Net Revenue by Month,,",
+]
+
+
+@pytest.mark.parametrize("rows", [LONGER_LABEL, LONGER_LABEL[::-1]])
+@pytest.mark.parametrize("typed", ["`net_revenue`", "net_revenue"])
+def test_a_longer_label_does_not_take_a_typed_name_and_its_breakdown(
+    client, semantic_layer, rows, typed
+):
+    semantic_layer.listing = (
+        "name,type,label,description,tags\n" + "\n".join(rows) + "\n"
+    )
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "metric_time,time,day week month,,\n"
+    )
+    semantic_layer.query_answer = "metric_time__month,net_revenue\n2026-01-01,100\n"
+
+    ask(client, f"show {typed} by month")
+
+    queried = semantic_layer.called("query_metrics")
+    assert [(call["metrics"], call["group_by"]) for call in queried] == [
+        (["net_revenue"], ["metric_time__month"])
+    ]
+
+
+def test_a_single_word_name_in_backticks_is_taken_before_a_longer_label(
+    client, semantic_layer
+):
+    semantic_layer.listing = (
+        "name,type,label,description,tags\n"
+        "monthly_revenue,simple,Revenue by Month,,\n"
+        "revenue,simple,Revenue,,\n"
+    )
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "metric_time,time,day week month,,\n"
+    )
+    semantic_layer.query_answer = "metric_time__month,revenue\n2026-01-01,100\n"
+
+    ask(client, "show `revenue` by month")
+
+    queried = semantic_layer.called("query_metrics")
+    assert [(call["metrics"], call["group_by"]) for call in queried] == [
+        (["revenue"], ["metric_time__month"])
+    ]
+
+
+def test_a_refused_compilation_is_not_shown_as_sql(client, semantic_layer):
+    refusal = "The semantic project sales has no valid build yet. Validate it, then ask again."
+    semantic_layer.sql_answer = refusal
+
+    text = parts_by_type(ask(client, "how is revenue computed?"))["text"][0]["text"]
+
+    assert text.endswith(refusal)
+    assert "```" not in text
+    assert "is computed by this query" not in text

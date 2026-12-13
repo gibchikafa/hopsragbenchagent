@@ -813,10 +813,16 @@ def _named(
     metric `revenue_per_order`, not `revenue` followed by a group-by. Of two
     that cover the same words, a name wins over another's label, wherever
     each is in the list: `net_revenue` is the metric of that name, not the
-    one labelled "Net Revenue".
+    one labelled "Net Revenue". A name typed out as an identifier, with its
+    underscores or in backticks, is taken before anything else: a label that
+    reads "Net Revenue by Month" does not swallow `net_revenue` and the
+    breakdown asked of it.
     """
     text = _normalise(question)
-    mentions: list[tuple[int, int, bool, str]] = []
+    typed = set(_identifiers(question)) | {
+        quoted.strip().lower() for quoted in re.findall(r"`([^`]+)`", question)
+    }
+    mentions: list[tuple[bool, int, int, bool, str]] = []
     for name, label in zip(names, labels, strict=False):
         for by_label, spelling in ((False, name), (True, label)):
             wanted = _normalise(spelling or "")
@@ -824,11 +830,14 @@ def _named(
                 continue
             start = text.find(wanted)
             if start >= 0:
+                as_typed = not by_label and str(name).lower() in typed
                 # the padding spaces are the word boundaries, not part of the mention
-                mentions.append((start + 1, start + len(wanted) - 1, by_label, name))
+                mentions.append(
+                    (not as_typed, start + 1, start + len(wanted) - 1, by_label, name)
+                )
     kept: list[tuple[str, int, int]] = []
-    for start, end, _, name in sorted(
-        mentions, key=lambda m: (m[0], m[0] - m[1], m[2])
+    for _, start, end, _, name in sorted(
+        mentions, key=lambda m: (m[0], m[1], m[1] - m[2], m[3])
     ):
         if any(
             start < other_end and other_start < end
@@ -836,7 +845,8 @@ def _named(
         ):
             continue
         kept.append((name, start, end))
-    return kept
+    # in the order of the question: the first mention is the metric asked for
+    return sorted(kept, key=lambda mention: mention[1])
 
 
 def _breakdown_asked(question: str, mention: tuple[str, int, int]) -> str | None:
@@ -857,6 +867,52 @@ def _breakdown_asked(question: str, mention: tuple[str, int, int]) -> str | None
         if w not in ("computed", "calculated", "defined")
     ]
     return " ".join(words) or None
+
+
+#: Words of a question about a metric that ask for nothing more than the metric.
+_ASKS_NOTHING_MORE = frozenset(
+    "a an and are as can chart could current did do does draw for from get give "
+    "graph how i in is it its layer like me metric metrics much my number of "
+    "our overall please plot project query s see semantic show sql tell the "
+    "to total us value want was we were what whats which would you "
+    "calculated computed defined".split()
+)
+
+
+def _unused_words(question: str, mention: tuple[str, int, int]) -> list[str]:
+    """The words of the question that neither name the metric nor ask for its breakdown.
+
+    "for completed orders" and "where order__status = 'completed'" are
+    conditions. The answer without them is a different number, so they are
+    said, never dropped.
+    """
+    text = _normalise(question)
+    _, start, end = mention
+    rest = text[:start] + " " + text[end:]
+    rest = re.sub(r" (?:by|per) .+$", " ", rest)
+    words = rest.split()
+    while words and words[-1] in ("for", "in", "of", "from", "as"):
+        # a preposition with nothing after it conditions nothing
+        words.pop()
+    unused = [word for word in words if word not in _ASKS_NOTHING_MORE]
+    if not unused:
+        return []
+    # with the preposition that introduces them: "for completed orders"
+    first = words.index(unused[0])
+    lead = (
+        words[first - 1 : first]
+        if first
+        and words[first - 1]
+        in (
+            "for",
+            "in",
+            "of",
+            "from",
+            "as",
+        )
+        else []
+    )
+    return lead + words[first:]
 
 
 class _GroupBy:
@@ -1251,6 +1307,16 @@ async def _from_metrics(ctx, question: str):
             f"list of metrics was cut after {len(metrics)}, so not every name is "
             f"known. Ask for the metric by its exact name.{catalog_caveats}"
         ), []
+    unused = _unused_words(question, mentions[0])
+    if unused:
+        # a filter, a second metric, a period: left out, the number is another one
+        return (
+            f"I can give {metric} as a whole or broken down by one dimension, but "
+            f'I cannot apply "{" ".join(unused)}", and {metric} without it '
+            "would be a different number. To narrow it, ask for it by a "
+            f'dimension, for example "{metric} by <dimension>", and read the '
+            "group you want."
+        ), []
     asked = _breakdown_asked(question, mentions[0])
     group = None
     if asked is not None:
@@ -1308,6 +1374,11 @@ async def _from_metrics(ctx, question: str):
             group_by=[group] if group else None,
         )
         by = f" by {group}" if group else ""
+        if not re.match(
+            r"\s*(?:(?:--[^\n]*|/\*.*?\*/)\s*)*(?:select|with)\b", sql, re.I | re.S
+        ):
+            # the tool's sentence saying why there is no query: said as it is
+            return sql, []
         return f"{metric}{by} is computed by this query:\n\n```sql\n{sql}\n```", []
 
     time_axis = bool(group) and group.startswith("metric_time__")
