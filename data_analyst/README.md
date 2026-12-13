@@ -140,6 +140,8 @@ METRIC_TOOLS = {tool.__name__: tool for tool in semantic_tools("plain", SEMANTIC
 - Group names stay the text they are, so `001` and `01` are two groups. Values are ranked and shown as exact numbers, not floats, and a group with no value is counted but not ranked.
 - A time series that may be partial gives its highest and lowest as those of the periods returned.
 - A metric or dimension list the tool cut is said to be the first entries of a longer one, and a breakdown missing from a cut list is not called unavailable.
+- With a cut list a match must be unequivocal: a metric named alone ("what is revenue"), a dimension by its whole name. "net revenue" beside a visible `revenue`, or "customer country" beside a visible `supplier__country`, is asked back, since the name meant may be past the cut.
+- A named time dimension keeps the grain asked for: "by order__order_ts__week" queries `order__order_ts__week`, and a grain it does not have is said.
 - What a tool says about its rows after them, such as an older build having answered, is split off with the SDK's `split_notes` and passed on as a caveat. An answer cut before its first row is said to be too large, not empty.
 
 Set the variable as a global user environment variable, as the other examples set their keys, so the deployment inherits it. Without it the analyst behaves as before and calls no tool. It needs an agent image whose SDK has `semantic_tools`; on an older one the variable is ignored.

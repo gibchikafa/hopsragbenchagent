@@ -81,7 +81,7 @@ import io
 import json
 import os
 import re
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 
 import matplotlib
 
@@ -854,19 +854,59 @@ def _breakdown_asked(question: str, mention: tuple[str, int, int]) -> str | None
     return " ".join(words) or None
 
 
-def _metric_group_by(
-    asked: str, dimensions: pd.DataFrame
-) -> tuple[str | None, list[str]]:
+class _GroupBy:
+    """What the words of a breakdown resolve to.
+
+    `group` is the group-by to query. Without one, `candidates` are the
+    dimensions the words could mean, and `refusal` is what to say instead of
+    querying. `whole_name` says the words spelled a dimension's whole name,
+    which is the only match that holds when the list of dimensions was cut.
+    """
+
+    def __init__(self, group=None, candidates=(), refusal=None, whole_name=False):
+        self.group = group
+        self.candidates = list(candidates)
+        self.refusal = refusal
+        self.whole_name = whole_name
+
+
+def _with_grain(name: str, tail: str, dimensions: pd.DataFrame) -> _GroupBy | None:
+    """A time dimension with the grain the words ask for: `order__order_ts__week`.
+
+    Without it the semantic layer answers at the dimension's default grain,
+    and a weekly question gets daily rows. None when the dimension is not a
+    time dimension or the words ask for no grain.
+    """
+    row = dimensions[dimensions["name"] == name].iloc[0]
+    if str(row.get("type", "")).lower() != "time":
+        return None
+    rest = tail.replace(_normalise(name), " ", 1)
+    grain = next((p for p in PERIODS if f" {p} " in rest), None)
+    if grain is None:
+        return None
+    grains = str(row.get("granularities", "")).lower().split()
+    if grains and grain not in grains:
+        return _GroupBy(
+            refusal=(
+                f"{name} is not available by {grain}. It is available by: "
+                f"{', '.join(grains)}."
+            )
+        )
+    return _GroupBy(group=f"{name}__{grain}", whole_name=True)
+
+
+def _metric_group_by(asked: str, dimensions: pd.DataFrame) -> _GroupBy:
     """The group-by the words name, or the ones they could mean when they name more than one.
 
     A dimension by its whole name first: "customer fiscal year" is
     `customer__fiscal_year`, whichever dimension comes first in the list and
-    whatever period its name ends with. Then by the part after the entity,
-    the longest one the words spell, when one dimension ends with it:
-    "country" alone, with a customer's and a supplier's to choose from, is a
-    question back to the person. A period of `metric_time` only when no
-    dimension is named: "by year" is the calendar year, unless a dimension is
-    itself called `year`, and then that is asked back too.
+    whatever period its name ends with. A time dimension takes the grain the
+    words add to its name. Then by the part after the entity, the longest
+    one the words spell, when one dimension ends with it: "country" alone,
+    with a customer's and a supplier's to choose from, is a question back to
+    the person. A period of `metric_time` only when no dimension is named:
+    "by year" is the calendar year, unless a dimension is itself called
+    `year`, and then that is asked back too.
     """
     tail = f" {asked} "
     names = [name for name in dimensions["name"] if name != "metric_time"]
@@ -875,19 +915,44 @@ def _metric_group_by(
         period = next((p for p in PERIODS if f" {p} " in tail), None)
     whole = [name for name in names if _normalise(name) in tail]
     if whole:
-        return max(whole, key=len), []
+        name = max(whole, key=len)
+        return _with_grain(name, tail, dimensions) or _GroupBy(
+            group=name, whole_name=True
+        )
     by_last = [name for name in names if _normalise(name.split("__")[-1]) in tail]
     if by_last:
         longest = max(len(name.split("__")[-1]) for name in by_last)
         by_last = [name for name in by_last if len(name.split("__")[-1]) == longest]
         if period and by_last[0].split("__")[-1] == period:
-            return None, [*by_last, f"metric_time__{period}"]
+            return _GroupBy(candidates=[*by_last, f"metric_time__{period}"])
         if len(by_last) == 1:
-            return by_last[0], []
-        return None, by_last
+            return _GroupBy(group=by_last[0])
+        return _GroupBy(candidates=by_last)
     if period:
-        return f"metric_time__{period}", []
-    return None, []
+        return _GroupBy(group=f"metric_time__{period}", whole_name=True)
+    return _GroupBy()
+
+
+#: Words beside a metric's name that are not part of a longer metric's name.
+_FILLER = frozenset(
+    "a an and are by calculated computed defined did do does for give how in is "
+    "me much my of our over per please s show sql tell the total was were what "
+    "whats which".split()
+)
+
+
+def _named_alone(question: str, mention: tuple[str, int, int]) -> bool:
+    """Whether the words beside a metric's mention leave no room for a longer name.
+
+    "what is revenue" names `revenue`. "what is net revenue" may name
+    `net_revenue`, which the list has when it is whole and may not have when
+    it was cut.
+    """
+    text = _normalise(question)
+    _, start, end = mention
+    before = text[:start].split()
+    after = text[end:].split()
+    return (not before or before[-1] in _FILLER) and (not after or after[0] in _FILLER)
 
 
 def _measure(value: str) -> Decimal | None:
@@ -972,6 +1037,14 @@ async def _from_metrics(ctx, question: str):
         return None
     # one metric per answer: a chart of one number against one dimension
     metric = mentions[0][0]
+    if _cut_note(catalog_notes) and not _named_alone(question, mentions[0]):
+        # With part of the list, the longest name seen is not the longest
+        # there is: "net revenue" would be answered with `revenue`.
+        return (
+            f"The question may name {metric}, or a metric with a longer name: the "
+            f"list of metrics was cut after {len(metrics)}, so not every name is "
+            f"known. Ask for the metric by its exact name.{catalog_caveats}"
+        ), []
     asked = _breakdown_asked(question, mentions[0])
     group = None
     if asked is not None:
@@ -981,21 +1054,36 @@ async def _from_metrics(ctx, question: str):
         dimensions = _tool_rows(discovered, "name")
         if dimensions is None:
             return discovered, []
-        group, candidates = _metric_group_by(asked, dimensions)
+        resolved = _metric_group_by(asked, dimensions)
+        group, candidates = resolved.group, resolved.candidates
+        _, dimension_notes = _tool_notes(discovered)
+        dimension_caveats = "".join(f"\n\nNote: {note}" for note in dimension_notes)
+        if resolved.refusal:
+            return resolved.refusal, []
+        if _cut_note(dimension_notes) and (
+            candidates or (group and not resolved.whole_name)
+        ):
+            # The end of a name is not the name: with part of the list,
+            # "customer country" would be answered with a supplier's.
+            seen = candidates or [group]
+            return (
+                f"I found {', '.join(_spoken(c) for c in seen)} for {asked}, but the "
+                f"list of dimensions of {metric} was cut after {len(dimensions)}, so "
+                "another may be meant. Ask for the dimension by its whole name."
+                + dimension_caveats
+            ), []
         if candidates:
             return (
                 f"{metric} can be broken down by more than one of those: "
                 f"{', '.join(_spoken(c) for c in candidates)}. Which one?"
             ), []
         if group is None:
-            _, dimension_notes = _tool_notes(discovered)
             if _cut_note(dimension_notes):
                 # not "it cannot": the dimension may be one the cut left out
                 return (
                     f"I could not find {asked} among the first {len(dimensions)} "
                     f"dimensions of {metric}: {_breakdowns(dimensions)}. The list "
-                    "was cut, so it may be one that was left out."
-                    + "".join(f"\n\nNote: {note}" for note in dimension_notes)
+                    "was cut, so it may be one that was left out." + dimension_caveats
                 ), []
             return (
                 f"I cannot break {metric} down by {asked}. It can be broken down "
@@ -1159,8 +1247,13 @@ async def _from_metrics(ctx, question: str):
 
 def _fmt(number) -> str:
     if isinstance(number, Decimal):
-        # exact: through a float, 9007199254740993 would read ...992
-        rounded = number.quantize(Decimal("0.01")) if number % 1 else number
+        # Exact: through a float, 9007199254740993 would read ...992. In a
+        # context of its own: the default one holds 28 digits, and a
+        # DECIMAL(38, 2) has more.
+        with localcontext() as context:
+            context.prec = 100
+            whole = number == number.to_integral_value()
+            rounded = number if whole else number.quantize(Decimal("0.01"))
         text = format(rounded, "f")
         return text.rstrip("0").rstrip(".") if "." in text else text
     try:

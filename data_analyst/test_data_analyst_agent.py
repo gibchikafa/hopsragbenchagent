@@ -1089,3 +1089,105 @@ def test_a_breakdown_missing_from_a_cut_dimension_list_is_not_called_unavailable
     assert "I cannot break" not in text
     assert CUT in text
     assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_longer_name_may_be_past_the_cut_of_the_metric_list(client, semantic_layer):
+    """`revenue` is in the part returned; `net_revenue` may be in the part that was not."""
+    semantic_layer.listing = (
+        "name,type,label,description,tags\nrevenue,simple,Revenue,,\n\n" + CUT + "\n"
+    )
+
+    text = parts_by_type(ask(client, "what is net revenue?"))["text"][0]["text"]
+
+    assert text.startswith(
+        "The question may name revenue, or a metric with a longer name"
+    )
+    assert "exact name" in text and CUT in text
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_metric_named_alone_is_answered_from_a_cut_list(client, semantic_layer):
+    semantic_layer.listing = (
+        "name,type,label,description,tags\nrevenue,simple,Revenue,,\n\n" + CUT + "\n"
+    )
+
+    text = parts_by_type(ask(client, "what is revenue?"))["text"][0]["text"]
+
+    assert text.startswith("revenue, from the sales semantic project: 392.")
+
+
+def test_the_end_of_a_name_is_not_enough_in_a_cut_dimension_list(
+    client, semantic_layer
+):
+    """`supplier__country` is in the part returned; the question says customer."""
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "supplier__country,categorical,,supplier,\n\n" + CUT + "\n"
+    )
+
+    text = parts_by_type(ask(client, "revenue by customer country"))["text"][0]["text"]
+
+    assert text.startswith(
+        "I found supplier country for customer country, but the list"
+    )
+    assert "whole name" in text and CUT in text
+    assert semantic_layer.called("query_metrics") == []
+
+
+def test_a_whole_dimension_name_is_enough_in_a_cut_dimension_list(
+    client, semantic_layer
+):
+    semantic_layer.dimensions = (
+        "name,type,granularities,entity_path,description\n"
+        "customer__country,categorical,,customer,\n\n" + CUT + "\n"
+    )
+
+    ask(client, "revenue by customer country")
+
+    assert semantic_layer.called("query_metrics")[0]["group_by"] == [
+        "customer__country"
+    ]
+
+
+def test_a_wide_decimal_is_shown_whole(client, semantic_layer):
+    """A DECIMAL(38, 2) has more digits than the default decimal context holds."""
+    semantic_layer.query_answer = "revenue\n123456789012345678901234567890.12\n"
+
+    text = parts_by_type(ask(client, "total revenue"))["text"][0]["text"]
+
+    assert text == (
+        "revenue, from the sales semantic project: 123456789012345678901234567890.12."
+    )
+
+
+TIME_DIMENSIONS = (
+    "name,type,granularities,entity_path,description\n"
+    "metric_time,time,day week month,,\n"
+    "order__order_ts,time,day week month,order,\n"
+)
+
+
+def test_a_named_time_dimension_keeps_the_grain_asked_for(client, semantic_layer):
+    semantic_layer.dimensions = TIME_DIMENSIONS
+    semantic_layer.query_answer = "order__order_ts__week,revenue\n2026-01-05 00:00:00,10\n2026-01-12 00:00:00,20\n"
+
+    ask(client, "revenue by order__order_ts__week")
+    ask(client, "revenue by order order ts")
+
+    assert [call["group_by"] for call in semantic_layer.called("query_metrics")] == [
+        ["order__order_ts__week"],
+        ["order__order_ts"],
+    ]
+
+
+def test_a_grain_a_time_dimension_does_not_have_is_said(client, semantic_layer):
+    semantic_layer.dimensions = TIME_DIMENSIONS
+
+    text = parts_by_type(ask(client, "revenue by order__order_ts__quarter"))["text"][0][
+        "text"
+    ]
+
+    assert text == (
+        "order__order_ts is not available by quarter. It is available by: day, week, month."
+    )
+    assert semantic_layer.called("query_metrics") == []
